@@ -14,7 +14,7 @@ import {
   Semaphore,
   Stream,
 } from "effect";
-import { type Address, Hash, Hex } from "ox";
+import { type Address, Hash, Hex, TypedData } from "ox";
 import {
   createStorageView,
   type StorageLayout,
@@ -25,6 +25,7 @@ import {
   type EVM,
   type EvmError,
   type ExecuteResult,
+  type SignedAuthorization,
 } from "typewriter-evm";
 import {
   decodeEventLog,
@@ -69,6 +70,7 @@ import {
   encodeBatchArg,
   encodeEnqueueCalldata,
   encodeExecuteCalldata,
+  encodeMutationCalldata,
   type SchedulerAuthorization,
 } from "./encoding";
 import { accessList, gasLimit, groupByGas, settlementGas } from "./gas";
@@ -89,6 +91,7 @@ import {
   seedScheduler,
 } from "./scheduler";
 import {
+  AUTHORIZATION_EIP712_TYPES,
   EXECUTE_EIP712_TYPES,
   EXPIRATION_MARGIN,
   MAX_FEE_PER_GAS,
@@ -131,6 +134,7 @@ import type {
   BatchListener,
   BlockEvent,
   BlockListener,
+  CreateAccountParams,
   ExecuteInput,
   IncludedMutation,
   Inclusion,
@@ -200,6 +204,7 @@ const DEPLOYMENT_LOCK_TIMEOUT_MS = 10_000;
 const WATCH_BUFFER_SIZE = 16;
 
 const SLOT_CACHE_MAX_ENTRIES = 200_000;
+const PREDICTED_CREDENTIALS_MAX_ENTRIES = 100_000;
 
 /** How many blocks a sent settlement waits before it is sent again. */
 const REBROADCAST_BLOCKS = 3n;
@@ -650,7 +655,7 @@ export function createTypewriterEffect<
       state,
       scheduler,
       preimages,
-      invalidateStorageCache,
+      invalidateStorageCache: invalidateSlots,
     } = yield* createRuntimeState(app, db, code, (slots) =>
       Effect.forEach(
         slots,
@@ -662,6 +667,20 @@ export function createTypewriterEffect<
         { concurrency: "unbounded" },
       ),
     );
+
+    /**
+     * Credentials by account and credential ID, as read to predict signature
+     * checks. A credential only changes when state rewinds, and a stale one
+     * only mispredicts, so they are dropped only then.
+     */
+    const predictedCredentials = new Map<
+      string,
+      { keyType: number; publicKey: Hex.Hex }
+    >();
+    const invalidateStorageCache = (slots?: readonly Hex.Hex[]) => {
+      invalidateSlots(slots);
+      if (slots === undefined) predictedCredentials.clear();
+    };
 
     // Every settlement is authorized by the scheduler's credential. revm runs
     // each execution from the scheduler without a signature, against the
@@ -1042,6 +1061,91 @@ export function createTypewriterEffect<
         }
       });
 
+    /** What `_authorizationDigest` hashes with. */
+    const domainSeparator = TypedData.hashDomain({
+      domain: {
+        ...TYPEWRITER_EIP712_DOMAIN,
+        chainId: app.chainId,
+        verifyingContract: app.address,
+      },
+    });
+    const authorizationTypehash = TypedData.hashType({
+      primaryType: "Authorization",
+      types: AUTHORIZATION_EIP712_TYPES,
+    });
+
+    const predictCredential = (
+      mutation: ReceivedMutation,
+    ): { keyType: number; publicKey: Hex.Hex } => {
+      if (mutation.name === "CreateAccount") {
+        return mutation.params as CreateAccountParams;
+      }
+      const { accountID, credentialID } = mutation.authorization;
+      const key = `${accountID}:${credentialID}`;
+      let credential = predictedCredentials.get(key);
+      if (credential === undefined) {
+        const stored = (
+          accounts as unknown as Record<
+            Hex.Hex,
+            {
+              credentials: {
+                [index: number]: { keyType: number; publicKey: Hex.Hex };
+              };
+            }
+          >
+        )[accountID]!.credentials[Number(credentialID)]!;
+        credential = { keyType: stored.keyType, publicKey: stored.publicKey };
+        // A missing credential reads as empty: leave it to be read again.
+        if (credential.publicKey === "0x") return credential;
+        predictedCredentials.set(key, credential);
+        if (predictedCredentials.size > PREDICTED_CREDENTIALS_MAX_ENTRIES) {
+          predictedCredentials.delete(
+            predictedCredentials.keys().next().value!,
+          );
+        }
+      }
+      return credential;
+    };
+
+    /**
+     * Starts verifying the signatures of `received` on worker threads, ahead
+     * of executing them. A wrong prediction only costs the evm a cache miss,
+     * so a mutation that cannot be predicted is skipped.
+     */
+    const prefetchSignatures = (
+      received: readonly { mutation: ReceivedMutation }[],
+    ) => {
+      const signatures: SignedAuthorization[] = [];
+      for (const { mutation } of received) {
+        const { authorization } = mutation;
+        try {
+          const credential = predictCredential(mutation);
+          if (credential.publicKey === "0x") continue;
+          signatures.push({
+            key_type: credential.keyType,
+            public_key: credential.publicKey,
+            signature: authorization.signature,
+            account_id: authorization.accountID,
+            credential_id: Hex.fromNumber(authorization.credentialID),
+            nonce: Hex.fromNumber(authorization.nonce),
+            expiration: Hex.fromNumber(authorization.expiration),
+            mutation: mutation.config.id,
+            mutation_data: encodeMutationCalldata(mutation),
+          });
+        } catch {}
+      }
+      if (signatures.length === 0) return;
+      // Synchronous, like the storage view's reads, so it adds no step for
+      // the fiber.
+      Effect.runSync(
+        evm.prefetchSignatures({
+          domain_separator: domainSeparator,
+          typehash: authorizationTypehash,
+          signatures,
+        }),
+      );
+    };
+
     const executeMutation = (
       mutation: ReceivedMutation,
       newPreimages: Hex.Hex[],
@@ -1172,6 +1276,7 @@ export function createTypewriterEffect<
           reply: Deferred.Deferred<AcceptedMutation, ExecuteMutationError>;
           mutation: AcceptedMutation;
         }[] = [];
+        prefetchSignatures(received);
         for (const { mutation, reply } of received) {
           const result = yield* Effect.result(
             executeMutation(mutation, newPreimages, block),
