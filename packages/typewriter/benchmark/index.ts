@@ -128,23 +128,32 @@ const benchmark = Effect.gen(function* () {
   const port = free.port;
   free.stop(true);
   const typewriterUrl = `http://localhost:${port}`;
-  yield* ChildProcess.make("bun", [`${import.meta.dir}/server.ts`], {
-    env: {
-      BENCHMARK_CONFIG: JSON.stringify({
-        port,
-        plan,
-        privateKey: SCHEDULER_KEY,
-        chainId,
-        rpcUrls: plan.transports.map(
-          (_, index) => `${chainServer.url}${index}`,
-        ),
-        databaseUrl: databaseUrl.toString(),
-      }),
+  // BENCHMARK_SERVER_ARGS passes extra flags to the server's bun, e.g. --cpu-prof-md.
+  // biome-ignore lint/complexity/useLiteralKeys: `process.env` has an index signature.
+  const serverArgs = (process.env["BENCHMARK_SERVER_ARGS"] ?? "")
+    .split(" ")
+    .filter((arg) => arg !== "");
+  yield* ChildProcess.make(
+    "bun",
+    [...serverArgs, `${import.meta.dir}/server.ts`],
+    {
+      env: {
+        BENCHMARK_CONFIG: JSON.stringify({
+          port,
+          plan,
+          privateKey: SCHEDULER_KEY,
+          chainId,
+          rpcUrls: plan.transports.map(
+            (_, index) => `${chainServer.url}${index}`,
+          ),
+          databaseUrl: databaseUrl.toString(),
+        }),
+      },
+      extendEnv: true,
+      stdout: "inherit",
+      stderr: "inherit",
     },
-    extendEnv: true,
-    stdout: "inherit",
-    stderr: "inherit",
-  }).pipe(Effect.orDie);
+  ).pipe(Effect.orDie);
 
   const included = Effect.tryPromise(() =>
     fetch(`${typewriterUrl}/included`).then(

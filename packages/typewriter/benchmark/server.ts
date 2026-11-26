@@ -38,6 +38,9 @@ typewriter.on("mutation", (event) => {
   }
 });
 
+// Exit on SIGTERM so `--cpu-prof` and `--heap-prof` write their profiles.
+process.on("SIGTERM", () => process.exit(0));
+
 Bun.serve({
   port,
   routes: {
