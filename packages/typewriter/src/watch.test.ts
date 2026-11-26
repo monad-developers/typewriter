@@ -36,8 +36,7 @@ const toRpcBlock = ({ number, hash, parentHash }: TestBlock) => ({
   transactions: [],
 });
 
-// Fails until the watch links catch-up blocks to the head before adding them.
-test.failing("a catch-up does not mix a stale view's fork with the chain", async () => {
+test("a catch-up does not mix a stale view's fork with the chain", async () => {
   // The first poll's head is `2a`, from a provider that lags behind the
   // reorg. Catching up to it, block 1 comes from a provider on the canonical
   // chain and block 2 from the lagging one. Later requests all see `3b`.

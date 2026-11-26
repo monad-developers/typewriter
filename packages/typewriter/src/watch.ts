@@ -56,13 +56,13 @@ export class UnrecoverableReorgError extends Data.TaggedError(
   }
 }
 
-/** A provider served a block off the finalized chain, from a stale view. */
+/** A provider served a block off the finalized chain, or off the chain of `latest`, from a stale view. */
 class StaleBlockError extends Data.TaggedError("StaleBlockError")<{
   number: bigint;
   hash: Hex.Hex;
 }> {
   override get message() {
-    return `Block ${this.number} (${this.hash}) does not descend from the finalized block`;
+    return `Block ${this.number} (${this.hash}) is from a stale view of the chain`;
   }
 }
 
@@ -183,12 +183,38 @@ export function watchChain(
           }
 
           // A window of requests in flight, in order, so a slow request holds
-          // up only the blocks after it, not a whole round.
+          // up only the blocks after it, not a whole round. Each comes from
+          // whichever provider answers, and one that lags a reorg serves the
+          // fork it replaced, so a block past `finalized` waits until the
+          // blocks after it link it to `latest`. Otherwise the watch could add
+          // a block of one chain, then remove it for the other.
+          let unlinked: LocalBlock[] = [];
           const catchUp = Stream.iterate(tip().number + 1n, (n) => n + 1n).pipe(
             Stream.takeWhile((n) => n <= latest.number),
             Stream.mapEffect(getBlock, { concurrency: CATCH_UP_CONCURRENCY }),
             Stream.runForEach((block) =>
-              reconcile(block).pipe(Effect.andThen(finalize(finalized))),
+              Effect.gen(function* () {
+                const parent = unlinked.at(-1);
+                if (
+                  (parent !== undefined && block.parentHash !== parent.hash) ||
+                  (block.number === latest.number && block.hash !== latest.hash)
+                ) {
+                  return yield* new StaleBlockError({
+                    number: block.number,
+                    hash: block.hash,
+                  });
+                }
+                unlinked.push(block);
+                if (
+                  block.number > finalized.number &&
+                  block.number < latest.number
+                ) {
+                  return;
+                }
+                for (const linked of unlinked) yield* reconcile(linked);
+                unlinked = [];
+                yield* finalize(finalized);
+              }),
             ),
           );
           // Meanwhile the head keeps coming, since the runtime signs
