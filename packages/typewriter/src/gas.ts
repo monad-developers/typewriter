@@ -16,7 +16,11 @@
  *   slot.
  * - EIP-7981 (MonadNext): an access list also costs 10 per token of its bytes,
  *   at 4 tokens a byte, and those tokens count toward the EIP-7623 floor.
- * - EIP-150: a call passes on at most 63/64 of the gas left.
+ * - EIP-150: a call passes on at most 63/64 of the gas left. Mutation code
+ *   makes no calls, so a settlement's calls are the precompiles that verify
+ *   signatures, each within one execution or the scheduler check, all made
+ *   by `execute`'s own frame, one at a time. A call that uses `gas` needs
+ *   `gas / 63` more left when it is made, and gets it back when it returns.
  * - EIP-2200: an SSTORE needs more than 2,300 gas left.
  * - Monad caps a transaction's gas limit at 30M in every hardfork.
  * - Typewriter.sol: `execute` checks its scheduler credential once, after its
@@ -34,6 +38,12 @@ type Execution = {
     "gas_used" | "access_list" | "slot_writes"
   >;
   calldata: Hex.Hex;
+  /**
+   * What of `calldata` a settlement carries once, however many executions
+   * join it, priced as calldata gas and EIP-7623 tokens. See
+   * `executeCalldataShare`.
+   */
+  shared?: { gas: number; tokens: number };
 };
 
 /** Monad's gas limit per transaction. */
@@ -41,6 +51,14 @@ export const TX_GAS_LIMIT_CAP = 30_000_000;
 const TRANSACTION_BASE_GAS = 21_000;
 const FLOOR_GAS_PER_TOKEN = 10;
 const SSTORE_SENTRY_GAS = 2_300;
+/** A call needs this fraction of the gas it uses left over (EIP-150). */
+const CALL_RETAINED_DIVISOR = 63;
+/**
+ * How much more the shared part of a settlement's calldata can cost than the
+ * first execution's: its offsets and lengths have more nonzero bytes, and its
+ * timestamp can differ.
+ */
+const SHARED_GROWTH = { gas: 600, tokens: 150 };
 
 /** The hardforks with MIP-8. */
 const PAGE_PRICED_SPECS: ReadonlySet<Spec> = new Set(["MonadTen", "MonadNext"]);
@@ -136,15 +154,23 @@ const checkGas = (spec: Spec, signed: boolean) =>
 
 /**
  * The most gas an execution can use under `spec`, so that a settlement of it
- * alone, with its scheduler signature, has a gas limit under the cap: a lone
- * execution's settlement charges at most its gas plus the signed check over
- * its own, and its limit adds 1/64, rounded up, and the SSTORE sentry. The
- * signed check also covers the floor's 10 gas per signature token.
+ * alone, with its scheduler signature, has a gas limit under the cap. Over
+ * its own gas, a lone execution's settlement charges the signed check over
+ * its own and the shared calldata's growth, or, if it binds, the floor of
+ * their tokens; its limit adds what its calls keep back, its gas / 63
+ * rounded up plus 1, and the SSTORE sentry.
  */
 export function settlementGas(spec: Spec): number {
-  return (
-    Math.floor(((TX_GAS_LIMIT_CAP - SSTORE_SENTRY_GAS - 1) * 64) / 65) -
-    (checkGas(spec, true) - SCHEDULER_AUTHORIZATION_GAS[spec].sender.warm)
+  const extra = Math.max(
+    checkGas(spec, true) -
+      SCHEDULER_AUTHORIZATION_GAS[spec].sender.warm +
+      SHARED_GROWTH.gas,
+    FLOOR_GAS_PER_TOKEN * (SIGNATURE_CALLDATA_TOKENS + SHARED_GROWTH.tokens),
+  );
+  return Math.floor(
+    ((TX_GAS_LIMIT_CAP - SSTORE_SENTRY_GAS - 2 - extra) *
+      CALL_RETAINED_DIVISOR) /
+      (CALL_RETAINED_DIVISOR + 1),
   );
 }
 
@@ -209,6 +235,12 @@ type Estimate = {
   keys: Set<string>;
   /** The pages of the called contract written so far. */
   writes: Set<string>;
+  /**
+   * The most gas any one execution used alone, or the scheduler check if
+   * signed: more than any one call within it uses.
+   */
+  maxCallerGas: number;
+  executions: number;
 };
 
 /** A settlement under `spec` with no executions yet, with a signature if `signed`. */
@@ -218,12 +250,14 @@ const emptyEstimate = (spec: Spec, signed: boolean): Estimate => ({
   addresses: new Set(),
   keys: new Set(),
   writes: new Set(),
+  maxCallerGas: signed ? SCHEDULER_AUTHORIZATION_GAS[spec].signature.warm : 0,
+  executions: 0,
 });
 
 function addExecution(
   spec: Spec,
   estimate: Estimate,
-  { executeResult, calldata }: Execution,
+  { executeResult, calldata, shared }: Execution,
 ) {
   // Its own run checked the scheduler credential, warm once the access list
   // takes back its cold reads, which the settlement checks once.
@@ -234,6 +268,19 @@ function addExecution(
   for (const byte of Hex.toBytes(calldata)) {
     estimate.tokens += byte === 0 ? 1 : 4;
   }
+  // The first execution's copy is the settlement's; the others' are not sent.
+  if (shared !== undefined && estimate.executions === 0) {
+    estimate.gas += SHARED_GROWTH.gas;
+    estimate.tokens += SHARED_GROWTH.tokens;
+  } else if (shared !== undefined) {
+    estimate.gas -= shared.gas;
+    estimate.tokens -= shared.tokens;
+  }
+  estimate.executions++;
+  estimate.maxCallerGas = Math.max(
+    estimate.maxCallerGas,
+    executeResult.gas_used,
+  );
 
   // An address or key costs once, when it joins the list.
   const list = (gas: number, bytes: number) => {
@@ -276,15 +323,23 @@ function addExecution(
 /**
  * The gas limit of `estimate`: its gas, but at least its EIP-7623 floor. A
  * floor-bound execution's `gas_used` hides the pages it shares, so the
- * savings alone can come in under that floor. On top, the 1/64 each call
- * keeps back (EIP-150) and the SSTORE sentry (EIP-2200).
+ * savings alone can come in under that floor. On top, what a call keeps back
+ * (EIP-150), and the SSTORE sentry (EIP-2200). Each call is within one
+ * execution or the scheduler check and uses less than its gas, or the
+ * settlement's, and what a call keeps back returns when it does, so the
+ * largest of them bounds it.
  */
-function limitOf({ gas, tokens }: Estimate): number {
+function limitOf({ gas, tokens, maxCallerGas }: Estimate): number {
   const charged = Math.max(
     gas,
     TRANSACTION_BASE_GAS + FLOOR_GAS_PER_TOKEN * tokens,
   );
-  return charged + Math.ceil(charged / 64) + SSTORE_SENTRY_GAS;
+  return (
+    charged +
+    Math.ceil(Math.min(maxCallerGas, charged) / CALL_RETAINED_DIVISOR) +
+    1 +
+    SSTORE_SENTRY_GAS
+  );
 }
 
 /**

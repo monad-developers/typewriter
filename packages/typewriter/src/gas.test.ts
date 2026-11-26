@@ -7,6 +7,7 @@ import {
   type ExecuteResult,
   type Spec,
 } from "typewriter-evm";
+import { encodeExecuteCalldata, executeCalldataShare } from "./encoding";
 import {
   accessList,
   gasLimit,
@@ -163,9 +164,11 @@ test("a settlement's gas limit covers the calldata floor of executions that shar
     data,
   ]);
 
+  // Floor-bound joined, with the check's gas well under the floor that binds.
+  expect(gasUsed).toBe(21_000 + 10 * 4 * 2_048);
   expect(
     gasLimit("MonadTen", checked("MonadTen", alone), false),
-  ).toBeGreaterThanOrEqual(gasUsed + senderGas("MonadTen"));
+  ).toBeGreaterThanOrEqual(gasUsed);
 });
 
 // Reads slots 0 and 128, whatever its calldata.
@@ -228,20 +231,18 @@ test("a settlement checks its scheduler credential once, with a signature if sig
   const unsigned = gasLimit("MonadTen", [execution, execution], false);
   const signed = gasLimit("MonadTen", [execution, execution], true);
 
-  // Two executions' gas, less their base gas and check but one.
+  // Two executions' gas, less their base gas and check but one, and what
+  // the larger's calls keep back.
+  const margin = Math.ceil((50_000 + senderGas("MonadTen")) / 63) + 1;
   expect(unsigned).toBe(
-    21_000 +
-      2 * 29_000 +
-      senderGas("MonadTen") +
-      Math.ceil((21_000 + 2 * 29_000 + senderGas("MonadTen")) / 64) +
-      2_300,
+    21_000 + 2 * 29_000 + senderGas("MonadTen") + margin + 2_300,
   );
   const signedGas =
     21_000 +
     2 * 29_000 +
     SCHEDULER_AUTHORIZATION_GAS.MonadTen.signature.warm +
     4 * SIGNATURE_CALLDATA_TOKENS;
-  expect(signed).toBe(signedGas + Math.ceil(signedGas / 64) + 2_300);
+  expect(signed).toBe(signedGas + margin + 2_300);
 });
 
 test("a signed settlement's gas limit covers the calldata floor of its signature", () => {
@@ -262,14 +263,13 @@ test("a signed settlement's gas limit covers the calldata floor of its signature
     calldata: data,
   };
   const unsignedFloor = 21_000 + 10 * 4 * 2_048;
+  const margin = Math.ceil(unsignedFloor / 63) + 1;
   expect(gasLimit("MonadTen", [execution], false)).toBe(
-    unsignedFloor + Math.ceil(unsignedFloor / 64) + 2_300,
+    unsignedFloor + margin + 2_300,
   );
   const floor = unsignedFloor + 10 * SIGNATURE_CALLDATA_TOKENS;
 
-  expect(gasLimit("MonadTen", [execution], true)).toBe(
-    floor + Math.ceil(floor / 64) + 2_300,
-  );
+  expect(gasLimit("MonadTen", [execution], true)).toBe(floor + margin + 2_300);
 });
 
 for (const spec of HARDFORKS) {
@@ -281,6 +281,7 @@ for (const spec of HARDFORKS) {
         slot_writes: [],
       },
       calldata: "0x" as const,
+      shared: { gas: 0, tokens: 0 },
     };
 
     for (const signed of [false, true]) {
@@ -305,4 +306,118 @@ test("the signed check covers its signature's calldata floor under every hardfor
       signature.warm - sender.warm + 4 * SIGNATURE_CALLDATA_TOKENS,
     ).toBeGreaterThanOrEqual(10 * SIGNATURE_CALLDATA_TOKENS);
   }
+});
+
+/** Calldata gas and EIP-7623 tokens of `data`. */
+const calldataCost = (data: Hex.Hex) => {
+  let gas = 0;
+  let tokens = 0;
+  for (const byte of Buffer.from(data.slice(2), "hex")) {
+    gas += byte === 0 ? 4 : 16;
+    tokens += byte === 0 ? 1 : 4;
+  }
+  return { gas, tokens };
+};
+
+for (const signed of [false, true]) {
+  test(`a settlement's gas limit covers the execute calldata its executions share${signed ? ", signed" : ""}`, () => {
+    const spec = "MonadTen";
+    const hash = `0x${"ab".repeat(32)}` as const;
+    const timestamp = 1_700_000_000n;
+    const credentialID = 1n;
+    const work = 50_000;
+    const items = Array.from({ length: 300 }, (_, i) => ({
+      mutations: [i % 2],
+      mutationData: [`0x${word(i).repeat(3)}` as const],
+      authorizationData: [`0x${"cd".repeat(64 + (i % 70))}` as const],
+    }));
+    // Each execution alone does `work` besides its calldata and its own
+    // check, every tenth a force-execute.
+    const executions = items.map((batch, i) => {
+      const calldata =
+        i % 10 === 9
+          ? encodeExecuteCalldata(
+              hash,
+              timestamp,
+              { mutations: [], mutationData: [], authorizationData: [] },
+              [BigInt(i)],
+              { credentialID, signature: "0x" },
+            )
+          : encodeExecuteCalldata(hash, timestamp, batch, [], {
+              credentialID,
+              signature: "0x",
+            });
+      return {
+        executeResult: {
+          gas_used:
+            21_000 + calldataCost(calldata).gas + work + senderGas(spec),
+          access_list: [],
+          slot_writes: [],
+        },
+        calldata,
+        shared: executeCalldataShare(calldata),
+      };
+    });
+    const batched = items.filter((_, i) => i % 10 !== 9);
+    const settlement = calldataCost(
+      encodeExecuteCalldata(
+        hash,
+        timestamp + 1n,
+        {
+          mutations: batched.flatMap((batch) => batch.mutations),
+          mutationData: batched.flatMap((batch) => batch.mutationData),
+          authorizationData: batched.flatMap(
+            (batch) => batch.authorizationData,
+          ),
+        },
+        items.flatMap((_, i) => (i % 10 === 9 ? [BigInt(i)] : [])),
+        { credentialID, signature: signed ? `0x${"ee".repeat(65)}` : "0x" },
+      ),
+    );
+    const check = signed
+      ? SCHEDULER_AUTHORIZATION_GAS[spec].signature.warm
+      : senderGas(spec);
+    const limit = gasLimit(spec, executions, signed);
+    const largest = Math.max(
+      ...executions.map(({ executeResult }) => executeResult.gas_used),
+    );
+    const unshared = gasLimit(
+      spec,
+      executions.map(({ shared: _, ...execution }) => execution),
+      signed,
+    );
+    const charged = limit - Math.ceil(largest / 63) - 1 - 2_300;
+
+    expect(charged).toBeGreaterThanOrEqual(
+      21_000 + settlement.gas + items.length * work + check,
+    );
+    expect(charged).toBeGreaterThanOrEqual(21_000 + 10 * settlement.tokens);
+    // Each execution after the first leaves out its head of 260 bytes and its
+    // empty authorization of 96.
+    expect(limit).toBeLessThan(unshared - 299 * 1_300);
+  });
+}
+
+test("an execution's share of execute calldata is its head and its empty authorization", () => {
+  const calldata = encodeExecuteCalldata(
+    `0x${"ab".repeat(32)}`,
+    1_700_000_000n,
+    {
+      mutations: [1],
+      mutationData: [`0x${"cd".repeat(40)}`],
+      authorizationData: [`0x${"ef".repeat(100)}`],
+    },
+    [],
+    { credentialID: 1n, signature: "0x" },
+  );
+  const bytes = Buffer.from(calldata.slice(2), "hex");
+  const shared = calldataCost(
+    `0x${Buffer.concat([bytes.subarray(0, 260), bytes.subarray(-96)]).toString("hex")}`,
+  );
+
+  // Less its two offsets' growth.
+  expect(executeCalldataShare(calldata)).toEqual({
+    gas: shared.gas - 48,
+    tokens: shared.tokens - 12,
+  });
 });

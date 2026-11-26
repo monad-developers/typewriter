@@ -296,6 +296,56 @@ export function schedulerCredentialCalldata(
   ]);
 }
 
+/**
+ * The head of `execute` calldata: the selector, `fromExecutionHash`,
+ * `timestamp`, the offsets of `batch`, `forceExecuteIndexes` and
+ * `authorization`, and the offsets of the three arrays of `batch`.
+ */
+const EXECUTE_HEAD_BYTES = 4 + 8 * 32;
+/**
+ * The tail of `execute` calldata with an empty scheduler signature:
+ * `authorization`'s credential ID, its signature's offset, and its length 0.
+ */
+const EMPTY_AUTHORIZATION_BYTES = 3 * 32;
+/**
+ * How much more an execution's own words of `execute` calldata can cost in a
+ * settlement than alone: its two offsets into `mutationData` and
+ * `authorizationData` grow from one nonzero byte to at most three, for
+ * calldata under 16 MiB.
+ */
+const EXECUTE_OFFSET_GROWTH = { gas: 2 * 2 * 12, tokens: 2 * 2 * 3 };
+
+/**
+ * What a settlement carries once of the `execute` calldata of one execution
+ * alone, with an empty scheduler signature: its head and its `authorization`,
+ * priced as calldata gas and EIP-7623 tokens, less what the execution's own
+ * words can grow by in the settlement. The array lengths are shared too, but
+ * left out.
+ */
+export function executeCalldataShare(calldata: Hex.Hex): {
+  gas: number;
+  tokens: number;
+} {
+  const bytes = Hex.toBytes(calldata);
+  const authorization = bytes.subarray(-EMPTY_AUTHORIZATION_BYTES);
+  // Its signature's offset is 0x40 and its length 0.
+  const unsigned =
+    bytes.length >= EXECUTE_HEAD_BYTES + EMPTY_AUTHORIZATION_BYTES &&
+    authorization
+      .subarray(32)
+      .every((byte, i) => byte === (i === 31 ? 0x40 : 0));
+  let gas = -EXECUTE_OFFSET_GROWTH.gas;
+  let tokens = -EXECUTE_OFFSET_GROWTH.tokens;
+  for (const byte of [
+    ...bytes.subarray(0, EXECUTE_HEAD_BYTES),
+    ...(unsigned ? authorization : []),
+  ]) {
+    gas += byte === 0 ? 4 : 16;
+    tokens += byte === 0 ? 1 : 4;
+  }
+  return { gas, tokens };
+}
+
 export function encodeEnqueueCalldata(args: {
   mutation: number;
   mutationData: Hex.Hex;

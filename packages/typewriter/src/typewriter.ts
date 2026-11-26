@@ -69,6 +69,7 @@ import {
   encodeBatchArg,
   encodeEnqueueCalldata,
   encodeExecuteCalldata,
+  executeCalldataShare,
   type SchedulerAuthorization,
 } from "./encoding";
 import { accessList, gasLimit, groupByGas, settlementGas } from "./gas";
@@ -237,6 +238,8 @@ type Execution = {
   executeResult: Extract<ExecuteResult, { status: "success" }>;
   /** The calldata it executed with, alone. */
   calldata: Hex.Hex;
+  /** What a settlement carries once of `calldata`. */
+  shared: { gas: number; tokens: number };
 };
 
 /**
@@ -1088,6 +1091,7 @@ export function createTypewriterEffect<
           fromExecutionHash,
           executeResult,
           calldata,
+          shared: executeCalldataShare(calldata),
         };
       });
 
@@ -1126,6 +1130,7 @@ export function createTypewriterEffect<
             fromExecutionHash,
             executeResult,
             calldata,
+            shared: executeCalldataShare(calldata),
           };
         }
         if (executeResult.status === "success") {
