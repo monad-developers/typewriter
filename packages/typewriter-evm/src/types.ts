@@ -72,11 +72,40 @@ export type JournalIdsParams = {
   journal_ids: number[];
 };
 
+export type ExecuteGroupParams = {
+  from: Address.Address;
+  to: Address.Address;
+  /** Applied before the group, and kept for later calls. */
+  block?: BlockParams;
+  /** The slot of `to` whose word replaces bytes 4..36 of each tx's calldata. */
+  execution_hash_slot: Hex.Hex;
+  /** A tx that succeeds with more gas is undone. */
+  max_gas: number;
+  txs: {
+    data: Hex.Hex;
+    /**
+     * A `bytes`-wide value at byte `offset` of `slot` of `to`, which must be
+     * zero or at least `min` when the tx is about to run.
+     */
+    expiration?: { slot: Hex.Hex; offset: number; bytes: number; min: number };
+  }[];
+};
+
+export type ExecuteGroupTxResult =
+  | { outcome: "expired"; expiration: number }
+  | { outcome: "too_large"; gas_used: number }
+  /** `execute` failed for this tx, which changed nothing. */
+  | { outcome: "error"; error: string }
+  | ({ outcome: "executed"; from_execution_hash: Hex.Hex } & ExecuteResult);
+
+export type ExecuteGroupResult = ExecuteGroupTxResult[];
+
 export type Request =
   | { method: "execute"; id: number; params: ExecuteParams }
   | { method: "readStorage"; id: number; params: ReadStorageParams }
   | { method: "revertJournals"; id: number; params: JournalIdsParams }
-  | { method: "pruneJournals"; id: number; params: JournalIdsParams };
+  | { method: "pruneJournals"; id: number; params: JournalIdsParams }
+  | { method: "executeGroup"; id: number; params: ExecuteGroupParams };
 
 export type Response<T = unknown> =
   | { id: number; ok: true; result: T }

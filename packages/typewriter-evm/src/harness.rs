@@ -38,6 +38,7 @@ enum Request {
     ReadStorage { id: u64, params: ReadStorageParams },
     RevertJournals { id: u64, params: JournalIdsParams },
     PruneJournals { id: u64, params: JournalIdsParams },
+    ExecuteGroup { id: u64, params: ExecuteGroupParams },
 }
 
 #[derive(Deserialize)]
@@ -158,6 +159,57 @@ struct ExecuteOk {
 struct SlotWrite {
     slot: B256,
     value: B256,
+}
+
+/// Executes `txs` in order, each a call from `from` to `to` at `block`, as
+/// `execute` would one at a time. Before each tx it writes the word at
+/// `execution_hash_slot` of `to` into the first argument of its calldata, and
+/// checks its expiration against the state the txs before it left. A tx that
+/// succeeds with more than `max_gas` is undone.
+#[derive(Deserialize)]
+struct ExecuteGroupParams {
+    from: Address,
+    to: Address,
+    block: Option<BlockParams>,
+    execution_hash_slot: U256,
+    max_gas: u64,
+    txs: Vec<GroupTx>,
+}
+
+#[derive(Deserialize)]
+struct GroupTx {
+    data: Bytes,
+    expiration: Option<ExpirationCheck>,
+}
+
+/// A `bytes`-wide unsigned value at byte `offset` of `slot` of `to`, from the
+/// least-significant byte, which must be zero or at least `min`.
+#[derive(Deserialize)]
+struct ExpirationCheck {
+    slot: U256,
+    offset: usize,
+    bytes: usize,
+    min: u64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum GroupTxResult {
+    Expired {
+        expiration: u64,
+    },
+    TooLarge {
+        gas_used: u64,
+    },
+    /// `execute` failed for this tx, which changed nothing.
+    Error {
+        error: String,
+    },
+    Executed {
+        from_execution_hash: B256,
+        #[serde(flatten)]
+        result: ExecuteOk,
+    },
 }
 
 // -----------------------------------------------------------------------------
@@ -358,6 +410,81 @@ impl EvmHarness {
         })
     }
 
+    fn execute_group(&mut self, params: &ExecuteGroupParams) -> Result<Vec<GroupTxResult>, String> {
+        if let Some(block) = &params.block {
+            self.set_block_context(block);
+        }
+        let mut results = Vec::with_capacity(params.txs.len());
+        for tx in &params.txs {
+            if let Some(check) = &tx.expiration {
+                let expiration = self.read_uint(params.to, check.slot, check.offset, check.bytes);
+                if expiration != 0 && expiration < check.min {
+                    results.push(GroupTxResult::Expired { expiration });
+                    continue;
+                }
+            }
+            let from_execution_hash: B256 =
+                self.read_word(params.to, params.execution_hash_slot).into();
+            if tx.data.len() < 36 {
+                return Err("group tx calldata is shorter than a selector and a word".into());
+            }
+            let mut data = tx.data.to_vec();
+            data[4..36].copy_from_slice(from_execution_hash.as_slice());
+            let execute = ExecuteParams {
+                from: params.from,
+                to: params.to,
+                data: data.into(),
+                value: U256::ZERO,
+                block: None,
+                access_list: AccessList::default(),
+            };
+            let result = match self.execute(&execute) {
+                Ok(result) => result,
+                Err(error) => {
+                    results.push(GroupTxResult::Error { error });
+                    continue;
+                }
+            };
+            match result.journal_id {
+                Some(journal_id) if result.outcome.gas_used > params.max_gas => {
+                    let journal = self.journals.remove(&journal_id).expect("just inserted");
+                    journal.undo(self.evm.0.ctx.journaled_state.db_mut());
+                    results.push(GroupTxResult::TooLarge {
+                        gas_used: result.outcome.gas_used,
+                    });
+                }
+                _ => results.push(GroupTxResult::Executed {
+                    from_execution_hash,
+                    result,
+                }),
+            }
+        }
+        Ok(results)
+    }
+
+    fn read_word(&self, address: Address, slot: U256) -> U256 {
+        let Ok(value) = self
+            .evm
+            .0
+            .ctx
+            .journaled_state
+            .db()
+            .storage_ref(address, slot);
+        value
+    }
+
+    /// Values wider than 8 bytes are truncated to their low 8 bytes.
+    fn read_uint(&self, address: Address, slot: U256, offset: usize, bytes: usize) -> u64 {
+        let word = self.read_word(address, slot);
+        let shifted = word >> (offset * 8);
+        let masked = if bytes >= 32 {
+            shifted
+        } else {
+            shifted & ((U256::from(1) << (bytes * 8)) - U256::from(1))
+        };
+        masked.saturating_to()
+    }
+
     fn read_storage(&self, params: &ReadStorageParams) -> BTreeMap<B256, B256> {
         let db = self.evm.0.ctx.journaled_state.db();
         params
@@ -520,6 +647,16 @@ pub fn dispatch_json(harness: &mut EvmHarness, request_json: &str) -> String {
         Request::PruneJournals { id, params } => {
             respond(id, empty(harness.prune_journals(&params)))
         }
+        Request::ExecuteGroup { id, params } => respond(id, harness.execute_group(&params)),
+    }
+}
+
+/// Runs an `ExecuteGroupParams` JSON and answers like `dispatch_json` with id 0.
+#[allow(dead_code)]
+pub fn execute_group_json(harness: &mut EvmHarness, params_json: &str) -> String {
+    match serde_json::from_str::<ExecuteGroupParams>(params_json) {
+        Ok(params) => respond(0, harness.execute_group(&params)),
+        Err(e) => respond::<EmptyResult>(0, Err(format!("parse error: {e}"))),
     }
 }
 

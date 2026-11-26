@@ -23,7 +23,10 @@ import {
 import {
   createEVM,
   type EVM,
+  EvmCallError,
   type EvmError,
+  type ExecuteGroupParams,
+  type ExecuteGroupTxResult,
   type ExecuteResult,
 } from "typewriter-evm";
 import {
@@ -334,6 +337,43 @@ function encodeMutation(
       ),
     catch: (cause) => new EncodeMutationError({ mutation, cause }),
   });
+}
+
+const ZERO_WORD = Hex.padLeft("0x0", 32);
+
+/**
+ * Where `accounts[accountID].credentials[index].expiration` is stored: the
+ * slot from a storage view that records the slot it reads, and the byte
+ * offset and width from the layout.
+ */
+function credentialExpirationLocator(layout: StorageLayout) {
+  const type = (label: string) => layout.types[label]!;
+  const member = (struct: string, label: string) =>
+    type(struct).members!.find((item) => item.label === label)!;
+  const account = type(
+    layout.storage.find(({ label }) => label === "accounts")!.type,
+  ).value!;
+  const credential = type(type(member(account, "credentials").type).base!);
+  const expiration = credential.members!.find(
+    ({ label }) => label === "expiration",
+  )!;
+  const offset = expiration.offset;
+  const bytes = Number(type(expiration.type).numberOfBytes);
+
+  let read: Hex.Hex | undefined;
+  const view = createStorageView(layout, (slots) => {
+    read = slots[0];
+    return slots.map(() => ZERO_WORD);
+  }) as unknown as {
+    accounts: Record<
+      Hex.Hex,
+      { credentials: { [index: number]: { expiration: number } } }
+    >;
+  };
+  return (accountID: Hex.Hex, index: number) => {
+    void view.accounts[accountID]!.credentials[index]!.expiration;
+    return { slot: read!, offset, bytes };
+  };
 }
 
 function toBlockParams(block: { number: bigint; timestamp: bigint }) {
@@ -691,26 +731,29 @@ export function createTypewriterEffect<
       }),
     );
     /**
-     * Fails if `revert` is `execute` rejecting the scheduler's credential.
-     * revm calls it from the scheduler without a signature, so these errors
-     * mean only that the credential expired or is gone, never that the
-     * mutation is at fault.
+     * The error for `revert` if it is `execute` rejecting the scheduler's
+     * credential. revm calls it from the scheduler without a signature, so
+     * these errors mean only that the credential expired or is gone, never
+     * that the mutation is at fault.
      */
-    const checkSchedulerCredential = (revert: Revert) =>
+    const schedulerCredentialError = (revert: Revert) =>
       revert.errorName === "SchedulerCredentialExpired" ||
       revert.errorName === "SchedulerCredentialNotFound"
-        ? Effect.fail(
-            new SchedulerCredentialError({
-              scheduler: app.scheduler.address,
-              address: app.address,
-              credentialID: schedulerCredentialID,
-              reason: revertMessage(
-                `credential ${schedulerCredentialID} fails \`execute\` in revm`,
-                revert,
-              ),
-            }),
-          )
-        : Effect.void;
+        ? new SchedulerCredentialError({
+            scheduler: app.scheduler.address,
+            address: app.address,
+            credentialID: schedulerCredentialID,
+            reason: revertMessage(
+              `credential ${schedulerCredentialID} fails \`execute\` in revm`,
+              revert,
+            ),
+          })
+        : undefined;
+    /** Fails if `revert` is `execute` rejecting the scheduler's credential. */
+    const checkSchedulerCredential = (revert: Revert) => {
+      const error = schedulerCredentialError(revert);
+      return error === undefined ? Effect.void : Effect.fail(error);
+    };
     /** Whether the scheduler sends what it authorizes, so no signature is needed. */
     const schedulerRelays =
       app.scheduler.address.toLowerCase() === app.relayer.address.toLowerCase();
@@ -1003,93 +1046,151 @@ export function createTypewriterEffect<
       }
     };
 
-    /** Rejects a mutation whose authorization or credential expires before `minExpiration`. */
-    const checkExpiration = (
-      mutation: ReceivedMutation,
-      minExpiration: number,
-    ): Effect.Effect<void, MutationExpiresTooSoonError> =>
-      Effect.gen(function* () {
-        const { authorization } = mutation;
-        if (
-          authorization.expiration !== 0 &&
-          authorization.expiration < minExpiration
-        ) {
-          return yield* new MutationExpiresTooSoonError({
-            expiration: authorization.expiration,
-            minExpiration,
-          });
-        }
+    const credentialExpiration = credentialExpirationLocator(app.storageLayout);
 
-        if (mutation.name === "CreateAccount") return;
-        const { credentials } = (
-          accounts as unknown as Record<
-            Hex.Hex,
-            {
-              credentials: { [index: number]: { expiration: number } };
-            }
-          >
-        )[authorization.accountID]!;
-        const credentialExpiration =
-          credentials[Number(authorization.credentialID)]!.expiration;
-        if (
-          credentialExpiration !== 0 &&
-          credentialExpiration < minExpiration
-        ) {
-          return yield* new MutationExpiresTooSoonError({
-            expiration: credentialExpiration,
-            minExpiration,
-          });
-        }
-      });
+    type MutationOutcome = Result.Result<
+      Execution & { mutation: AcceptedMutation },
+      ExecuteMutationError | SchedulerCredentialError
+    >;
 
-    const executeMutation = (
-      mutation: ReceivedMutation,
+    /**
+     * Executes `mutations` in order in one evm call. Each is checked against
+     * the state the ones before it left: its credential's expiration, and the
+     * execution hash its calldata starts from.
+     */
+    const executeMutations = (
+      mutations: ReceivedMutation[],
       newPreimages: Hex.Hex[],
       block: { number: bigint; timestamp: bigint },
     ) =>
       Effect.gen(function* () {
         const { timestamp } = block;
-        const fromExecutionHash = yield* readExecutionHash;
-        const calldata = yield* encodeMutation(
-          mutation,
-          fromExecutionHash,
-          timestamp,
-          schedulerCredentialID,
-        );
-        yield* checkExpiration(mutation, Number(timestamp) + EXPIRATION_MARGIN);
-        const executeResult = yield* evm.execute({
+        const minExpiration = Number(timestamp) + EXPIRATION_MARGIN;
+        const outcomes: (MutationOutcome | undefined)[] = [];
+        const txs: ExecuteGroupParams["txs"] = [];
+        const executed: { index: number; calldata: Hex.Hex }[] = [];
+        for (const [index, mutation] of mutations.entries()) {
+          // The execution hash is written in by the evm.
+          const encoded = yield* Effect.result(
+            encodeMutation(
+              mutation,
+              ZERO_WORD,
+              timestamp,
+              schedulerCredentialID,
+            ),
+          );
+          if (Result.isFailure(encoded)) {
+            outcomes.push(Result.fail(encoded.failure));
+            continue;
+          }
+          const { authorization } = mutation;
+          if (
+            authorization.expiration !== 0 &&
+            authorization.expiration < minExpiration
+          ) {
+            outcomes.push(
+              Result.fail(
+                new MutationExpiresTooSoonError({
+                  expiration: authorization.expiration,
+                  minExpiration,
+                }),
+              ),
+            );
+            continue;
+          }
+          outcomes.push(undefined);
+          executed.push({ index, calldata: encoded.success });
+          txs.push({
+            data: encoded.success,
+            expiration:
+              mutation.name === "CreateAccount"
+                ? undefined
+                : {
+                    ...credentialExpiration(
+                      authorization.accountID,
+                      Number(authorization.credentialID),
+                    ),
+                    min: minExpiration,
+                  },
+          });
+        }
+        if (txs.length === 0) return outcomes as MutationOutcome[];
+
+        const results = yield* evm.executeGroup({
           from: app.scheduler.address,
           to: app.address,
-          data: calldata,
           block: toBlockParams(block),
+          execution_hash_slot: executionHashSlot,
+          max_gas: settlementGas(app.hardfork),
+          txs,
         });
-        if (executeResult.status === "revert") {
-          const revert = decodeRevert(app.abi, executeResult.data);
-          yield* checkSchedulerCredential(revert);
-          return yield* new MutationRevertedError(revert);
+        for (const [i, result] of results.entries()) {
+          const { index, calldata } = executed[i]!;
+          outcomes[index] = executionOutcome(
+            mutations[index]!,
+            calldata,
+            result,
+            minExpiration,
+            newPreimages,
+          );
         }
-        if (executeResult.status === "halt") {
-          return yield* new MutationHaltedError({
-            reason: executeResult.reason,
-          });
-        }
-        if (executeResult.gas_used > settlementGas(app.hardfork)) {
-          yield* evm.revertJournals({
-            journal_ids: [executeResult.journal_id],
-          });
-          invalidateStorageCache();
-          return yield* new MutationTooLargeError({
-            gas: executeResult.gas_used,
-          });
-        }
-        recordExecution(executeResult, newPreimages);
-        return {
-          mutation: updateMutationToAccepted(mutation, nextExecutionIndex++),
-          fromExecutionHash,
-          executeResult,
-          calldata,
-        };
+        return outcomes as MutationOutcome[];
       });
+
+    const executionOutcome = (
+      mutation: ReceivedMutation,
+      calldata: Hex.Hex,
+      result: ExecuteGroupTxResult,
+      minExpiration: number,
+      newPreimages: Hex.Hex[],
+    ): MutationOutcome => {
+      if (result.outcome === "expired") {
+        return Result.fail(
+          new MutationExpiresTooSoonError({
+            expiration: result.expiration,
+            minExpiration,
+          }),
+        );
+      }
+      if (result.outcome === "error") {
+        return Result.fail(
+          new EvmCallError({
+            method: "execute",
+            message: `execute failed: ${result.error}`,
+            cause: result.error,
+          }),
+        );
+      }
+      if (result.outcome === "too_large") {
+        invalidateStorageCache();
+        return Result.fail(new MutationTooLargeError({ gas: result.gas_used }));
+      }
+      const { outcome: _, from_execution_hash, ...executeResult } = result;
+      if (executeResult.status === "revert") {
+        const revert = decodeRevert(app.abi, executeResult.data);
+        return Result.fail(
+          schedulerCredentialError(revert) ?? new MutationRevertedError(revert),
+        );
+      }
+      if (executeResult.status === "halt") {
+        return Result.fail(
+          new MutationHaltedError({ reason: executeResult.reason }),
+        );
+      }
+      recordExecution(executeResult, newPreimages);
+      const fromExecutionHash = Hex.padLeft(from_execution_hash, 32);
+      return Result.succeed({
+        mutation: updateMutationToAccepted(mutation, nextExecutionIndex++),
+        fromExecutionHash,
+        executeResult,
+        // The calldata as it executed, from its execution hash.
+        calldata: Hex.concat(
+          Hex.slice(calldata, 0, 4),
+          fromExecutionHash,
+          Hex.slice(calldata, 36),
+        ),
+      });
+    };
 
     /**
      * Force-executes an enqueue, or returns `undefined` if it fails, unless
@@ -1172,10 +1273,13 @@ export function createTypewriterEffect<
           reply: Deferred.Deferred<AcceptedMutation, ExecuteMutationError>;
           mutation: AcceptedMutation;
         }[] = [];
-        for (const { mutation, reply } of received) {
-          const result = yield* Effect.result(
-            executeMutation(mutation, newPreimages, block),
-          );
+        const results = yield* executeMutations(
+          received.map(({ mutation }) => mutation),
+          newPreimages,
+          block,
+        );
+        for (const [index, { mutation, reply }] of received.entries()) {
+          const result = results[index]!;
           if (Result.isFailure(result)) {
             if (result.failure._tag === "SchedulerCredentialError") {
               return yield* result.failure;

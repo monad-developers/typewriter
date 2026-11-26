@@ -1,5 +1,7 @@
 import { Data, Effect, Ref } from "effect";
 import type {
+  ExecuteGroupParams,
+  ExecuteGroupResult,
   ExecuteParams,
   ExecuteResult,
   InitParams,
@@ -14,6 +16,9 @@ export type {
   AccessList,
   AccountParams,
   BlockParams,
+  ExecuteGroupParams,
+  ExecuteGroupResult,
+  ExecuteGroupTxResult,
   ExecuteParams,
   ExecuteResult,
   InitParams,
@@ -66,6 +71,9 @@ export type EVM = {
   readonly execute: (
     params: ExecuteParams,
   ) => Effect.Effect<ExecuteResult, EvmError>;
+  readonly executeGroup: (
+    params: ExecuteGroupParams,
+  ) => Effect.Effect<ExecuteGroupResult, EvmError>;
   readonly readStorage: (
     params: ReadStorageParams,
   ) => Effect.Effect<ReadStorageResult, EvmError>;
@@ -162,6 +170,12 @@ export const createEVM = (
       execute: (params) =>
         call<ExecuteResult>("execute", (id) => ({
           method: "execute",
+          id,
+          params,
+        })),
+      executeGroup: (params) =>
+        call<ExecuteGroupResult>("executeGroup", (id) => ({
+          method: "executeGroup",
           id,
           params,
         })),
