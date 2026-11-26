@@ -32,7 +32,7 @@ import { logger, loggerLayer } from "../src/logger";
 import { layerRpc } from "../src/rpc";
 import type { RpcRequest } from "../src/rpc-transport";
 import { loadSolidityApp } from "../src/sol-build";
-import { createTypewriterEffect } from "../src/typewriter";
+import { createTypewriterEffect, EvmIo } from "../src/typewriter";
 import { EXPIRATION_MARGIN, TYPEWRITER_ABI } from "../src/typewriter-constants";
 import type { ExecuteError, ProgramError } from "../src/typewriter-errors";
 import {
@@ -698,6 +698,8 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
     ),
     Effect.provide(layerRpc(transports)),
     Effect.provideService(Clock.Clock, clock),
+    // The evm's groups resolve at points the scheduler picks, like I/O.
+    Effect.provideService(EvmIo, scheduler.io),
     Effect.provide(
       Layer.succeed(Random.Random, new Rng(plan.seed, "runtime").toRandom()),
     ),

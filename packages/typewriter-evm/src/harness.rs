@@ -652,7 +652,6 @@ pub fn dispatch_json(harness: &mut EvmHarness, request_json: &str) -> String {
 }
 
 /// Runs an `ExecuteGroupParams` JSON and answers like `dispatch_json` with id 0.
-#[allow(dead_code)]
 pub fn execute_group_json(harness: &mut EvmHarness, params_json: &str) -> String {
     match serde_json::from_str::<ExecuteGroupParams>(params_json) {
         Ok(params) => respond(0, harness.execute_group(&params)),
@@ -762,5 +761,93 @@ mod tests {
             slots: vec![U256::ZERO],
         });
         assert_eq!(storage[&B256::ZERO], B256::from(U256::from(1)));
+    }
+
+    /// PUSH1 4 CALLDATALOAD PUSH1 1 SSTORE, then COUNTER: records the word
+    /// after the selector in slot 1 and counts in slot 0.
+    fn group_contract() -> Vec<u8> {
+        let mut code = vec![0x60, 0x04, 0x35, 0x60, 0x01, 0x55];
+        code.extend_from_slice(COUNTER);
+        code
+    }
+
+    fn group(max_gas: u64, txs: Vec<GroupTx>) -> ExecuteGroupParams {
+        ExecuteGroupParams {
+            from: address(CALLER),
+            to: address(CONTRACT),
+            block: None,
+            execution_hash_slot: U256::ZERO,
+            max_gas,
+            txs,
+        }
+    }
+
+    fn group_tx(expiration: Option<ExpirationCheck>) -> GroupTx {
+        GroupTx {
+            data: Bytes::from(vec![0xff; 36]),
+            expiration,
+        }
+    }
+
+    fn slot(harness: &EvmHarness, n: u64) -> U256 {
+        harness.read_word(address(CONTRACT), U256::from(n))
+    }
+
+    #[test]
+    fn group_writes_the_current_execution_hash_into_each_tx() {
+        let code = group_contract();
+        let mut harness = harness(&[(CONTRACT, &code)]);
+        let results = harness
+            .execute_group(&group(u64::MAX, vec![group_tx(None), group_tx(None)]))
+            .unwrap();
+        let hashes: Vec<B256> = results
+            .iter()
+            .map(|result| match result {
+                GroupTxResult::Executed {
+                    from_execution_hash,
+                    ..
+                } => *from_execution_hash,
+                _ => panic!("not executed"),
+            })
+            .collect();
+        assert_eq!(hashes, vec![B256::ZERO, B256::from(U256::from(1))]);
+        assert_eq!(slot(&harness, 1), U256::from(1));
+        assert_eq!(slot(&harness, 0), U256::from(2));
+    }
+
+    #[test]
+    fn group_checks_expiration_against_the_state_before_each_tx() {
+        let code = group_contract();
+        let mut harness = harness(&[(CONTRACT, &code)]);
+        let check = || {
+            Some(ExpirationCheck {
+                slot: U256::ZERO,
+                offset: 0,
+                bytes: 5,
+                min: 2,
+            })
+        };
+        let results = harness
+            .execute_group(&group(u64::MAX, vec![group_tx(check()), group_tx(check())]))
+            .unwrap();
+        assert!(matches!(results[0], GroupTxResult::Executed { .. }));
+        assert!(matches!(
+            results[1],
+            GroupTxResult::Expired { expiration: 1 }
+        ));
+        assert_eq!(slot(&harness, 0), U256::from(1));
+    }
+
+    #[test]
+    fn group_undoes_a_tx_over_max_gas() {
+        let code = group_contract();
+        let mut harness = harness(&[(CONTRACT, &code)]);
+        let results = harness
+            .execute_group(&group(1, vec![group_tx(None)]))
+            .unwrap();
+        assert!(matches!(results[0], GroupTxResult::TooLarge { .. }));
+        assert_eq!(slot(&harness, 0), U256::ZERO);
+        assert_eq!(slot(&harness, 1), U256::ZERO);
+        assert!(harness.journals.is_empty());
     }
 }

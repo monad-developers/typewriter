@@ -1,5 +1,6 @@
 import {
   Clock,
+  Context,
   Deferred,
   Duration,
   Effect,
@@ -342,6 +343,14 @@ function encodeMutation(
 const ZERO_WORD = Hex.padLeft("0x0", 32);
 
 /**
+ * Waits for a group the evm runs on its own thread. The simulation replaces
+ * it, so the result reaches the runtime at a point its scheduler picks.
+ */
+export const EvmIo = Context.Reference<
+  <a, e>(effect: Effect.Effect<a, e>) => Effect.Effect<a, e>
+>("typewriter/EvmIo", { defaultValue: () => (effect) => effect });
+
+/**
  * Where `accounts[accountID].credentials[index].expiration` is stored: the
  * slot from a storage view that records the slot it reads, and the byte
  * offset and width from the layout.
@@ -482,6 +491,8 @@ function createRuntimeState(
     /** The keccak256 preimages the storage view enumerates mapping keys from. */
     preimages: Set<Hex.Hex>;
     invalidateStorageCache: (slots?: readonly Hex.Hex[]) => void;
+    /** Marks whether a group runs, whose writes the cache does not know yet. */
+    setGroupRunning: (running: boolean) => void;
   },
   DbError | EvmError | RpcError
 > {
@@ -516,6 +527,17 @@ function createRuntimeState(
     });
 
     const slotCache = new Map<Hex.Hex, Hex.Hex>();
+    /**
+     * A group runs on the evm's thread while the JS thread runs on. A read
+     * meanwhile waits for it in the evm, so the view shows the state after
+     * every group started, as if each executed when it started. The cache
+     * can't tell which slots it wrote until its results arrive, so the read
+     * drops all of it.
+     */
+    let groupRunning = false;
+    const setGroupRunning = (running: boolean) => {
+      groupRunning = running;
+    };
     const invalidateStorageCache = (slots?: readonly Hex.Hex[]) => {
       if (slots === undefined) {
         slotCache.clear();
@@ -530,6 +552,10 @@ function createRuntimeState(
     const storageProxy = createStorageView(
       app.storageLayout,
       (slots) => {
+        if (groupRunning) {
+          slotCache.clear();
+          groupRunning = false;
+        }
         const missingSlots = slots.filter((slot) => !slotCache.has(slot));
         if (missingSlots.length > 0) {
           const fetched = Effect.runSync(
@@ -562,6 +588,7 @@ function createRuntimeState(
       scheduler: schedulerOf(storageProxy),
       preimages,
       invalidateStorageCache,
+      setGroupRunning,
     };
   });
 }
@@ -691,6 +718,7 @@ export function createTypewriterEffect<
       scheduler,
       preimages,
       invalidateStorageCache,
+      setGroupRunning,
     } = yield* createRuntimeState(app, db, code, (slots) =>
       Effect.forEach(
         slots,
@@ -1116,7 +1144,7 @@ export function createTypewriterEffect<
         }
         if (txs.length === 0) return outcomes as MutationOutcome[];
 
-        const results = yield* evm.executeGroup({
+        const pending = yield* evm.startExecuteGroup({
           from: app.scheduler.address,
           to: app.address,
           block: toBlockParams(block),
@@ -1124,6 +1152,11 @@ export function createTypewriterEffect<
           max_gas: settlementGas(app.hardfork),
           txs,
         });
+        setGroupRunning(true);
+        // The JS thread runs on meanwhile; the evm lock is still held.
+        const results = yield* (yield* EvmIo)(pending);
+        // The results below update the cache before anything reads it.
+        setGroupRunning(false);
         for (const [i, result] of results.entries()) {
           const { index, calldata } = executed[i]!;
           outcomes[index] = executionOutcome(

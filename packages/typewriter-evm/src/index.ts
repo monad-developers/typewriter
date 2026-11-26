@@ -37,6 +37,7 @@ const NATIVE_PATH = `${import.meta.dir}/../native/typewriter-evm.node`;
 
 type NativeEvmHandle = {
   readonly call: (requestJson: string) => string;
+  readonly executeGroup: (paramsJson: string) => Promise<string>;
 };
 
 type NativeAddon = {
@@ -74,6 +75,14 @@ export type EVM = {
   readonly executeGroup: (
     params: ExecuteGroupParams,
   ) => Effect.Effect<ExecuteGroupResult, EvmError>;
+  /**
+   * Queues a group on the evm's thread now, and gives what waits for its
+   * results. Every call made after it sees the state the group leaves, and
+   * blocks until the group is done.
+   */
+  readonly startExecuteGroup: (
+    params: ExecuteGroupParams,
+  ) => Effect.Effect<Effect.Effect<ExecuteGroupResult, EvmError>, EvmError>;
   readonly readStorage: (
     params: ReadStorageParams,
   ) => Effect.Effect<ReadStorageResult, EvmError>;
@@ -98,12 +107,12 @@ function loadNativeAddon(): NativeAddon {
   }
 }
 
-// Creates one native EVM harness per createEVM. Every method is one
-// synchronous native call, which blocks the thread, so the harness only ever
-// sees one request at a time without a lock. Nothing in a call suspends, so
-// `Effect.runSync` on a call always completes. Keep native methods synchronous:
-// an async native method needs calls to be serialized again. The native harness
-// is freed when the handle is garbage collected.
+// Creates one native EVM harness per createEVM, on a thread of its own that
+// runs requests in the order they are made. Every method but
+// `startExecuteGroup` is one synchronous native call, which blocks the JS
+// thread until its response, so `Effect.runSync` on it always completes. A
+// group runs while the JS thread runs on; a call made meanwhile waits for it.
+// The native harness is freed when the handle is garbage collected.
 export const createEVM = (
   initParams: InitParams,
 ): Effect.Effect<EVM, EvmCallError> =>
@@ -166,7 +175,48 @@ export const createEVM = (
         return res.result as T;
       });
 
+    const parseResponse = <T>(
+      method: Request["method"],
+      responseJson: string,
+    ): Effect.Effect<T, EvmError> =>
+      Effect.gen(function* () {
+        const res = yield* Effect.try({
+          try: () => JSON.parse(responseJson) as Response,
+          catch: (e) =>
+            new EvmProtocolError({
+              message: `invalid response JSON: ${responseJson}`,
+              cause: e,
+            }),
+        });
+        if (!res.ok) {
+          return yield* new EvmCallError({
+            method,
+            message: `${method} failed: ${res.error}`,
+            cause: res.error,
+          });
+        }
+        return res.result as T;
+      });
+
     const evm: EVM = {
+      startExecuteGroup: (params) =>
+        Effect.try({
+          try: () => native.executeGroup(JSON.stringify(params)),
+          catch: (e) =>
+            new EvmCrashed({ message: "native call failed", cause: e }),
+        }).pipe(
+          Effect.map((response) =>
+            Effect.tryPromise({
+              try: () => response,
+              catch: (e) =>
+                new EvmCrashed({ message: "native call failed", cause: e }),
+            }).pipe(
+              Effect.flatMap((json) =>
+                parseResponse<ExecuteGroupResult>("executeGroup", json),
+              ),
+            ),
+          ),
+        ),
       execute: (params) =>
         call<ExecuteResult>("execute", (id) => ({
           method: "execute",
