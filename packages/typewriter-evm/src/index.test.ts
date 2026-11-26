@@ -20,7 +20,7 @@ const P256_VERIFIER = "0x0000000000000000000000000000000000000100" as const;
 
 import { expect, test } from "bun:test";
 import { Effect, Exit, Fiber, Scheduler } from "effect";
-import { Hash, Hex } from "ox";
+import { AbiParameters, Hash, Hex, P256, PublicKey, Secp256k1 } from "ox";
 import { createStorageView } from "storage-layout";
 import { TEST_PUBLIC_CLIENT } from "../test/setup";
 import {
@@ -680,4 +680,154 @@ test("runSync completes while another call is paused mid-call", async () => {
   });
 
   await Effect.runPromise(Effect.scoped(program));
+});
+
+test("prefetched signatures give the same precompile output and gas as unprefetched ones", async () => {
+  const artifact = await loadPrecompileCaller();
+  const callerAddr = await deployArtifact(artifact);
+  const ECRECOVER = "0x0000000000000000000000000000000000000001" as const;
+
+  // `_authorizationDigest` in Typewriter.sol, for this authorization.
+  const params = {
+    domain_separator: Hash.keccak256(Hex.fromString("domain")),
+    typehash: Hash.keccak256(Hex.fromString("typehash")),
+  };
+  const authorization = {
+    account_id: Hash.keccak256(Hex.fromString("account")),
+    credential_id: "0x1",
+    nonce: "0x5",
+    expiration: "0x0",
+    mutation: 7,
+    mutation_data: "0x1234",
+  } as const;
+  const digest = Hash.keccak256(
+    Hex.concat(
+      "0x1901",
+      params.domain_separator,
+      Hash.keccak256(
+        AbiParameters.encode(
+          AbiParameters.from([
+            "bytes32, bytes32, uint64, uint256, uint40, uint8, bytes32",
+          ]),
+          [
+            params.typehash,
+            authorization.account_id,
+            1n,
+            5n,
+            0,
+            7,
+            Hash.keccak256(authorization.mutation_data),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  const word = (value: Hex.Hex | bigint | number) =>
+    Hex.padLeft(typeof value === "string" ? value : Hex.fromNumber(value), 32);
+  const p256Key = P256.randomPrivateKey();
+  const p256Point = P256.getPublicKey({ privateKey: p256Key });
+  const p256Message = Hash.sha256(digest);
+  const p256 = P256.sign({ payload: p256Message, privateKey: p256Key });
+  const p256Signature = Hex.concat(word(p256.r), word(p256.s));
+  const p256Input = (signature: Hex.Hex) =>
+    Hex.concat(p256Message, signature, word(p256Point.x), word(p256Point.y));
+  // An invalid signature: s is off by one.
+  const badP256Signature = Hex.concat(word(p256.r), word(BigInt(p256.s) + 1n));
+
+  const secp = Secp256k1.sign({
+    payload: digest,
+    privateKey: Secp256k1.randomPrivateKey(),
+  });
+  // Typewriter.sol's encoding, r ‖ s ‖ v.
+  const secpSignature = Hex.concat(
+    word(secp.r),
+    word(secp.s),
+    Hex.fromNumber(27 + Number(secp.yParity), { size: 1 }),
+  );
+  // What `ecrecover(digest, v, r, s)` passes the precompile.
+  const secpInput = Hex.concat(
+    digest,
+    word(27 + Number(secp.yParity)),
+    word(secp.r),
+    word(secp.s),
+  );
+
+  const p256PublicKey = PublicKey.toHex(p256Point);
+  const cases = [
+    // A hit for each key type, and for an invalid signature.
+    {
+      key_type: 2,
+      signature: secpSignature,
+      target: ECRECOVER,
+      input: secpInput,
+      hit: true,
+    },
+    {
+      key_type: 0,
+      signature: p256Signature,
+      target: P256_VERIFIER,
+      input: p256Input(p256Signature),
+      hit: true,
+    },
+    {
+      key_type: 0,
+      signature: badP256Signature,
+      target: P256_VERIFIER,
+      input: p256Input(badP256Signature),
+      hit: true,
+    },
+    // A misprediction: the call's signature is not the prefetched one.
+    {
+      key_type: 0,
+      signature: p256Signature,
+      target: P256_VERIFIER,
+      input: p256Input(badP256Signature),
+      hit: false,
+    },
+  ] as const;
+
+  const program = Effect.gen(function* () {
+    const evm = yield* createEVM({
+      spec: "MonadTen",
+      chain_id: 31337,
+      accounts: { [callerAddr]: { code: artifact.deployedBytecode.object } },
+    });
+    // Without its journal ID, which differs between runs.
+    const call = (target: Hex.Hex, input: Hex.Hex) =>
+      evm
+        .execute({
+          from: SCHEDULER_ADDR,
+          to: callerAddr,
+          data: callPrecompileData(target, input),
+        })
+        .pipe(Effect.map((result) => ({ ...result, journal_id: undefined })));
+    for (const { key_type, signature, target, input, hit } of cases) {
+      const unprefetched = yield* call(target, input);
+      const queued = yield* evm.prefetchSignatures({
+        ...params,
+        signatures: [
+          {
+            ...authorization,
+            key_type,
+            public_key: key_type === 2 ? "0x" : p256PublicKey,
+            signature,
+          },
+        ],
+      });
+      expect(queued).toBe(1);
+      // Let a worker finish it, so the lookup finds it done.
+      yield* Effect.promise(() => Bun.sleep(50));
+      const before = evm.signatureCacheStats();
+      const prefetched = yield* call(target, input);
+      const after = evm.signatureCacheStats();
+
+      expect(prefetched).toEqual(unprefetched);
+      expect(after.hits - before.hits).toBe(hit ? 1 : 0);
+      expect(after.misses - before.misses).toBe(hit ? 0 : 1);
+    }
+    return yield* call(P256_VERIFIER, p256Input(p256Signature));
+  });
+  const valid = await Effect.runPromise(Effect.scoped(program));
+  expect(valid.status).toBe("success");
 });

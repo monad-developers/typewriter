@@ -72,6 +72,42 @@ export type JournalIdsParams = {
   journal_ids: number[];
 };
 
+/**
+ * An authorization, with the key type and public key it is predicted to be
+ * verified with. Numbers are hex, as the U256 the native side reads.
+ */
+export type SignedAuthorization = {
+  key_type: number;
+  public_key: Hex.Hex;
+  signature: Hex.Hex;
+  account_id: Hex.Hex;
+  credential_id: Hex.Hex;
+  nonce: Hex.Hex;
+  expiration: Hex.Hex;
+  mutation: number;
+  mutation_data: Hex.Hex;
+};
+
+export type PrefetchSignaturesParams = {
+  /** The contract's `DOMAIN_SEPARATOR`. */
+  domain_separator: Hex.Hex;
+  /** `AUTHORIZATION_TYPEHASH`. */
+  typehash: Hex.Hex;
+  signatures: SignedAuthorization[];
+};
+
+/** Counters since the process started, shared by every EVM in it. */
+export type SignatureCacheStats = {
+  /** Checks queued for the workers. */
+  prefetched: number;
+  /** Lookups that found a result, after waiting for a worker or not. */
+  hits: number;
+  /** Hits that waited for a worker to finish. */
+  waits: number;
+  /** Lookups that ran the check themselves. */
+  misses: number;
+};
+
 export type Request =
   | { method: "execute"; id: number; params: ExecuteParams }
   | { method: "readStorage"; id: number; params: ReadStorageParams }

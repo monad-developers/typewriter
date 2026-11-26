@@ -4,10 +4,12 @@ import type {
   ExecuteResult,
   InitParams,
   JournalIdsParams,
+  PrefetchSignaturesParams,
   ReadStorageParams,
   ReadStorageResult,
   Request,
   Response,
+  SignatureCacheStats,
 } from "./types";
 
 export type {
@@ -18,8 +20,11 @@ export type {
   ExecuteResult,
   InitParams,
   JournalIdsParams,
+  PrefetchSignaturesParams,
   ReadStorageParams,
   ReadStorageResult,
+  SignatureCacheStats,
+  SignedAuthorization,
   Spec,
 } from "./types";
 
@@ -32,6 +37,8 @@ const NATIVE_PATH = `${import.meta.dir}/../native/typewriter-evm.node`;
 
 type NativeEvmHandle = {
   readonly call: (requestJson: string) => string;
+  readonly prefetchSignatures: (paramsJson: string) => number;
+  readonly signatureCacheStats: () => string;
 };
 
 type NativeAddon = {
@@ -75,6 +82,16 @@ export type EVM = {
   readonly pruneJournals: (
     params: JournalIdsParams,
   ) => Effect.Effect<void, EvmError>;
+  /**
+   * Starts checking the signatures `params` predicts on worker threads, so
+   * the ecrecover and P256VERIFY calls that match them exactly find their
+   * results ready. Gas and results never depend on it: a call that matches
+   * nothing runs as usual. Returns how many checks it queued.
+   */
+  readonly prefetchSignatures: (
+    params: PrefetchSignaturesParams,
+  ) => Effect.Effect<number>;
+  readonly signatureCacheStats: () => SignatureCacheStats;
 };
 
 function loadNativeAddon(): NativeAddon {
@@ -183,6 +200,10 @@ export const createEVM = (
           id,
           params,
         })).pipe(Effect.asVoid),
+      prefetchSignatures: (params) =>
+        Effect.sync(() => native.prefetchSignatures(JSON.stringify(params))),
+      signatureCacheStats: () =>
+        JSON.parse(native.signatureCacheStats()) as SignatureCacheStats,
     };
 
     return evm;
