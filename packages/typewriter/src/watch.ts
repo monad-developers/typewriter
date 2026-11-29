@@ -56,15 +56,21 @@ export class UnrecoverableReorgError extends Data.TaggedError(
   }
 }
 
-/** A provider served a block off the finalized chain, from a stale view. */
+/** A provider served a block from a stale view of the chain. */
 class StaleBlockError extends Data.TaggedError("StaleBlockError")<{
   number: bigint;
   hash: Hex.Hex;
 }> {
   override get message() {
-    return `Block ${this.number} (${this.hash}) does not descend from the finalized block`;
+    return `Block ${this.number} (${this.hash}) is from a stale view of the chain`;
   }
 }
+
+/** Whether `blocks` are one chain, in order, up to `head`. */
+const leadsTo = (blocks: readonly LocalBlock[], head: { hash: Hex.Hex }) =>
+  blocks.every(
+    (block, i) => block.hash === (blocks[i + 1]?.parentHash ?? head.hash),
+  );
 
 export type WatchError = RpcError | UnrecoverableReorgError;
 
@@ -184,13 +190,30 @@ export function watchChain(
 
           // A window of requests in flight, in order, so a slow request holds
           // up only the blocks after it, not a whole round.
-          const catchUp = Stream.iterate(tip().number + 1n, (n) => n + 1n).pipe(
-            Stream.takeWhile((n) => n <= latest.number),
-            Stream.mapEffect(getBlock, { concurrency: CATCH_UP_CONCURRENCY }),
-            Stream.runForEach((block) =>
-              reconcile(block).pipe(Effect.andThen(finalize(finalized))),
-            ),
-          );
+          const blocks = (from: bigint, to: bigint) =>
+            Stream.iterate(from, (n) => n + 1n).pipe(
+              Stream.takeWhile((n) => n <= to),
+              Stream.mapEffect(getBlock, { concurrency: CATCH_UP_CONCURRENCY }),
+            );
+          const catchUp = Effect.gen(function* () {
+            // No reorg replaces these, so they go on as they come.
+            yield* blocks(tip().number + 1n, finalized.number).pipe(
+              Stream.runForEach((block) =>
+                reconcile(block).pipe(Effect.andThen(finalize(finalized))),
+              ),
+            );
+            // Each request can reach a different provider, and one that lags
+            // a reorg serves the fork it replaced.
+            const unfinalized = yield* blocks(
+              tip().number + 1n,
+              latest.number,
+            ).pipe(Stream.runCollect);
+            if (!leadsTo(unfinalized, latest)) {
+              return yield* new StaleBlockError(latest);
+            }
+            for (const block of unfinalized) yield* reconcile(block);
+            yield* finalize(finalized);
+          });
           // Meanwhile the head keeps coming, since the runtime signs
           // settlements with its timestamp.
           const refreshHead = Effect.sleep(
