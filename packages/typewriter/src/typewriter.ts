@@ -14,7 +14,7 @@ import {
   Semaphore,
   Stream,
 } from "effect";
-import { type Address, Hash, Hex, TypedData } from "ox";
+import { type Address, Hash, Hex } from "ox";
 import {
   createStorageView,
   type StorageLayout,
@@ -70,7 +70,6 @@ import {
   encodeBatchArg,
   encodeEnqueueCalldata,
   encodeExecuteCalldata,
-  encodeMutationCalldata,
   type SchedulerAuthorization,
 } from "./encoding";
 import { accessList, gasLimit, groupByGas, settlementGas } from "./gas";
@@ -91,7 +90,10 @@ import {
   seedScheduler,
 } from "./scheduler";
 import {
-  AUTHORIZATION_EIP712_TYPES,
+  authorizationDigestParams,
+  signedAuthorization,
+} from "./signature-prefetch";
+import {
   EXECUTE_EIP712_TYPES,
   EXPIRATION_MARGIN,
   MAX_FEE_PER_GAS,
@@ -1062,17 +1064,7 @@ export function createTypewriterEffect<
       });
 
     /** What `_authorizationDigest` hashes with. */
-    const domainSeparator = TypedData.hashDomain({
-      domain: {
-        ...TYPEWRITER_EIP712_DOMAIN,
-        chainId: app.chainId,
-        verifyingContract: app.address,
-      },
-    });
-    const authorizationTypehash = TypedData.hashType({
-      primaryType: "Authorization",
-      types: AUTHORIZATION_EIP712_TYPES,
-    });
+    const digestParams = authorizationDigestParams(app.chainId, app.address);
 
     const predictCredential = (
       mutation: ReceivedMutation,
@@ -1117,33 +1109,16 @@ export function createTypewriterEffect<
     ) => {
       const signatures: SignedAuthorization[] = [];
       for (const { mutation } of received) {
-        const { authorization } = mutation;
         try {
           const credential = predictCredential(mutation);
           if (credential.publicKey === "0x") continue;
-          signatures.push({
-            key_type: credential.keyType,
-            public_key: credential.publicKey,
-            signature: authorization.signature,
-            account_id: authorization.accountID,
-            credential_id: Hex.fromNumber(authorization.credentialID),
-            nonce: Hex.fromNumber(authorization.nonce),
-            expiration: Hex.fromNumber(authorization.expiration),
-            mutation: mutation.config.id,
-            mutation_data: encodeMutationCalldata(mutation),
-          });
+          signatures.push(signedAuthorization(mutation, credential));
         } catch {}
       }
       if (signatures.length === 0) return;
       // Synchronous, like the storage view's reads, so it adds no step for
       // the fiber.
-      Effect.runSync(
-        evm.prefetchSignatures({
-          domain_separator: domainSeparator,
-          typehash: authorizationTypehash,
-          signatures,
-        }),
-      );
+      Effect.runSync(evm.prefetchSignatures({ ...digestParams, signatures }));
     };
 
     const executeMutation = (
