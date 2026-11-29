@@ -3,7 +3,7 @@ import type { TypewriterSolidityEntrypoint } from "../src";
 export const STORAGE_LAYOUT = {
   storage: [
     {
-      astId: 750,
+      astId: 856,
       contract: "src/Assessment.sol:Assessment",
       label: "accounts",
       offset: 0,
@@ -11,15 +11,15 @@ export const STORAGE_LAYOUT = {
       type: "t_mapping(t_bytes32,t_struct(Account)26_storage)",
     },
     {
-      astId: 754,
+      astId: 860,
       contract: "src/Assessment.sol:Assessment",
       label: "queue",
       offset: 0,
       slot: "1",
-      type: "t_array(t_struct(QueuedMutation)700_storage)dyn_storage",
+      type: "t_array(t_struct(QueuedMutation)803_storage)dyn_storage",
     },
     {
-      astId: 756,
+      astId: 862,
       contract: "src/Assessment.sol:Assessment",
       label: "executionIndex",
       offset: 0,
@@ -27,7 +27,7 @@ export const STORAGE_LAYOUT = {
       type: "t_uint256",
     },
     {
-      astId: 759,
+      astId: 864,
       contract: "src/Assessment.sol:Assessment",
       label: "executionHash",
       offset: 0,
@@ -35,12 +35,20 @@ export const STORAGE_LAYOUT = {
       type: "t_bytes32",
     },
     {
-      astId: 1889,
+      astId: 867,
+      contract: "src/Assessment.sol:Assessment",
+      label: "scheduler",
+      offset: 0,
+      slot: "4",
+      type: "t_struct(Scheduler)159_storage",
+    },
+    {
+      astId: 2488,
       contract: "src/Assessment.sol:Assessment",
       label: "state",
       offset: 0,
-      slot: "4",
-      type: "t_struct(State)1755_storage",
+      slot: "7",
+      type: "t_struct(State)2356_storage",
     },
   ],
   types: {
@@ -50,11 +58,22 @@ export const STORAGE_LAYOUT = {
       numberOfBytes: "32",
       base: "t_struct(Credential)15_storage",
     },
-    "t_array(t_struct(QueuedMutation)700_storage)dyn_storage": {
+    "t_array(t_struct(QueuedMutation)803_storage)dyn_storage": {
       encoding: "dynamic_array",
       label: "struct Typewriter.QueuedMutation[]",
       numberOfBytes: "32",
-      base: "t_struct(QueuedMutation)700_storage",
+      base: "t_struct(QueuedMutation)803_storage",
+    },
+    "t_array(t_struct(SchedulerCredential)148_storage)dyn_storage": {
+      encoding: "dynamic_array",
+      label: "struct SchedulerCredential[]",
+      numberOfBytes: "32",
+      base: "t_struct(SchedulerCredential)148_storage",
+    },
+    t_bool: {
+      encoding: "inplace",
+      label: "bool",
+      numberOfBytes: "1",
     },
     t_bytes32: {
       encoding: "inplace",
@@ -71,6 +90,11 @@ export const STORAGE_LAYOUT = {
       label: "enum KeyType",
       numberOfBytes: "1",
     },
+    "t_enum(SchedulerRole)137": {
+      encoding: "inplace",
+      label: "enum SchedulerRole",
+      numberOfBytes: "1",
+    },
     "t_mapping(t_bytes32,t_struct(Account)26_storage)": {
       encoding: "mapping",
       key: "t_bytes32",
@@ -84,6 +108,13 @@ export const STORAGE_LAYOUT = {
       label: "mapping(uint192 => uint64)",
       numberOfBytes: "32",
       value: "t_uint64",
+    },
+    "t_mapping(t_uint256,t_bool)": {
+      encoding: "mapping",
+      key: "t_uint256",
+      label: "mapping(uint256 => bool)",
+      numberOfBytes: "32",
+      value: "t_bool",
     },
     "t_mapping(t_uint256,t_bytes32)": {
       encoding: "mapping",
@@ -100,26 +131,26 @@ export const STORAGE_LAYOUT = {
         {
           astId: 19,
           contract: "src/Assessment.sol:Assessment",
-          label: "nonces",
-          offset: 0,
-          slot: "0",
-          type: "t_mapping(t_uint192,t_uint64)",
-        },
-        {
-          astId: 23,
-          contract: "src/Assessment.sol:Assessment",
           label: "credentials",
           offset: 0,
-          slot: "1",
+          slot: "0",
           type: "t_array(t_struct(Credential)15_storage)dyn_storage",
+        },
+        {
+          astId: 21,
+          contract: "src/Assessment.sol:Assessment",
+          label: "rootCredentials",
+          offset: 0,
+          slot: "1",
+          type: "t_uint256",
         },
         {
           astId: 25,
           contract: "src/Assessment.sol:Assessment",
-          label: "activeCredentials",
+          label: "nonces",
           offset: 0,
           slot: "2",
-          type: "t_uint64",
+          type: "t_mapping(t_uint192,t_uint64)",
         },
       ],
     },
@@ -162,13 +193,13 @@ export const STORAGE_LAYOUT = {
         },
       ],
     },
-    "t_struct(QueuedMutation)700_storage": {
+    "t_struct(QueuedMutation)803_storage": {
       encoding: "inplace",
       label: "struct Typewriter.QueuedMutation",
       numberOfBytes: "96",
       members: [
         {
-          astId: 693,
+          astId: 796,
           contract: "src/Assessment.sol:Assessment",
           label: "mutation",
           offset: 0,
@@ -176,7 +207,7 @@ export const STORAGE_LAYOUT = {
           type: "t_uint8",
         },
         {
-          astId: 695,
+          astId: 798,
           contract: "src/Assessment.sol:Assessment",
           label: "enqueuedTimestamp",
           offset: 1,
@@ -184,7 +215,7 @@ export const STORAGE_LAYOUT = {
           type: "t_uint40",
         },
         {
-          astId: 697,
+          astId: 800,
           contract: "src/Assessment.sol:Assessment",
           label: "mutationData",
           offset: 0,
@@ -192,7 +223,7 @@ export const STORAGE_LAYOUT = {
           type: "t_bytes_storage",
         },
         {
-          astId: 699,
+          astId: 802,
           contract: "src/Assessment.sol:Assessment",
           label: "authorizationData",
           offset: 0,
@@ -201,13 +232,83 @@ export const STORAGE_LAYOUT = {
         },
       ],
     },
-    "t_struct(State)1755_storage": {
+    "t_struct(Scheduler)159_storage": {
+      encoding: "inplace",
+      label: "struct Scheduler",
+      numberOfBytes: "96",
+      members: [
+        {
+          astId: 152,
+          contract: "src/Assessment.sol:Assessment",
+          label: "credentials",
+          offset: 0,
+          slot: "0",
+          type: "t_array(t_struct(SchedulerCredential)148_storage)dyn_storage",
+        },
+        {
+          astId: 154,
+          contract: "src/Assessment.sol:Assessment",
+          label: "rootCredentials",
+          offset: 0,
+          slot: "1",
+          type: "t_uint256",
+        },
+        {
+          astId: 158,
+          contract: "src/Assessment.sol:Assessment",
+          label: "usedNonces",
+          offset: 0,
+          slot: "2",
+          type: "t_mapping(t_uint256,t_bool)",
+        },
+      ],
+    },
+    "t_struct(SchedulerCredential)148_storage": {
+      encoding: "inplace",
+      label: "struct SchedulerCredential",
+      numberOfBytes: "64",
+      members: [
+        {
+          astId: 139,
+          contract: "src/Assessment.sol:Assessment",
+          label: "expiration",
+          offset: 0,
+          slot: "0",
+          type: "t_uint40",
+        },
+        {
+          astId: 142,
+          contract: "src/Assessment.sol:Assessment",
+          label: "keyType",
+          offset: 5,
+          slot: "0",
+          type: "t_enum(KeyType)5",
+        },
+        {
+          astId: 145,
+          contract: "src/Assessment.sol:Assessment",
+          label: "role",
+          offset: 6,
+          slot: "0",
+          type: "t_enum(SchedulerRole)137",
+        },
+        {
+          astId: 147,
+          contract: "src/Assessment.sol:Assessment",
+          label: "publicKey",
+          offset: 0,
+          slot: "1",
+          type: "t_bytes_storage",
+        },
+      ],
+    },
+    "t_struct(State)2356_storage": {
       encoding: "inplace",
       label: "struct State",
       numberOfBytes: "64",
       members: [
         {
-          astId: 1750,
+          astId: 2351,
           contract: "src/Assessment.sol:Assessment",
           label: "accumulator",
           offset: 0,
@@ -215,7 +316,7 @@ export const STORAGE_LAYOUT = {
           type: "t_bytes32",
         },
         {
-          astId: 1754,
+          astId: 2355,
           contract: "src/Assessment.sol:Assessment",
           label: "slots",
           offset: 0,
