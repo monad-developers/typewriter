@@ -63,7 +63,7 @@ import {
   type DbError,
   type DbStatement,
 } from "./db-transport";
-import { creationCodeHash, type Migration, resolveDeployment } from "./deploy";
+import { creationCodeHash, resolveDeployment } from "./deploy";
 import {
   EMPTY_BATCH,
   encodeBatchArg,
@@ -176,8 +176,11 @@ export type TypewriterEffect<
   manifest: TypewriterManifest<mutationsConfig>;
   /** The deployment's contract. */
   address: Address.Address;
-  /** Whether this start deployed the contract, or resumed its deployment. */
-  migration: Migration;
+  /**
+   * Whether this start deployed the contract, so the deployment is new and
+   * its state is empty. `false` when it resumed an existing deployment.
+   */
+  isNewDeployment: boolean;
   execute: <const name extends keyof mutationsConfig & string>(
     submitted: TypewriterMutationInput<mutationsConfig, name>,
   ) => Effect.Effect<void, ExecuteError>;
@@ -201,18 +204,11 @@ const SLOT_CACHE_MAX_ENTRIES = 200_000;
 /** How many blocks a sent settlement waits before it is sent again. */
 const REBROADCAST_BLOCKS = 3n;
 
-/** How often a broadcast fails at warning for the same reason. */
-const BROADCAST_WARNING_INTERVAL_MS = 60_000;
-
 /**
  * How often the runtime reads the relayer's balance at a final block, to
  * check it against its settlements' fees.
  */
 const BALANCE_CHECK_INTERVAL_MS = 60_000;
-
-/** The broadcast errors of a transaction that a provider already has, or has landed. */
-const ALREADY_SENT =
-  /already known|known transaction|already imported|already exists|nonce too low/i;
 
 /** How many blocks a settlement can go without landing after it is first sent. */
 const STUCK_BLOCKS = 300n;
@@ -686,6 +682,14 @@ export function createTypewriterEffect<
         reason: "it has no live scheduler credential",
       });
     }
+    // The ID that removing this scheduler's credential takes.
+    yield* Effect.logInfo("Using scheduler credential").pipe(
+      Effect.annotateLogs({
+        scheduler: app.scheduler.address,
+        credential_id: schedulerCredentialID,
+        relayer: app.relayer.address,
+      }),
+    );
     /**
      * Fails if `revert` is `execute` rejecting the scheduler's credential.
      * revm calls it from the scheduler without a signature, so these errors
@@ -916,12 +920,6 @@ export function createTypewriterEffect<
 
     // Sends to every provider, and is sent again until it lands, so a
     // provider that fails or answers wrongly only delays it.
-    //
-    // A failure that every provider gives is a warning, such as too little
-    // balance, once per reason a minute, since a settlement is sent again
-    // every few blocks. A provider that already has it, or a nonce it already
-    // took, is only a debug log.
-    let lastBroadcastWarning: { reason: string; at: number } | undefined;
     const broadcast = (settlement: SentSettlement) =>
       rpc
         .requestAll({
@@ -930,29 +928,12 @@ export function createTypewriterEffect<
         })
         .pipe(
           Effect.catch((error) =>
-            Effect.gen(function* () {
-              const reason = error.message;
-              const annotate = Effect.annotateLogs({
+            Effect.logDebug("Failed settlement broadcast", error).pipe(
+              Effect.annotateLogs({
                 transaction_hash: settlement.hash,
                 nonce: settlement.nonce,
-              });
-              const now = yield* Clock.currentTimeMillis;
-              if (
-                ALREADY_SENT.test(reason) ||
-                (lastBroadcastWarning?.reason === reason &&
-                  now - lastBroadcastWarning.at < BROADCAST_WARNING_INTERVAL_MS)
-              ) {
-                return yield* Effect.logDebug(
-                  "Failed settlement broadcast",
-                  error,
-                ).pipe(annotate);
-              }
-              lastBroadcastWarning = { reason, at: now };
-              yield* Effect.logWarning(
-                "Failed settlement broadcast",
-                error,
-              ).pipe(annotate);
-            }),
+              }),
+            ),
           ),
           Effect.forkIn(scope),
         );
@@ -1974,7 +1955,7 @@ export function createTypewriterEffect<
       schema: app.mutationSchema,
       manifest: app.manifest,
       address: app.address,
-      migration: deployment.migration,
+      isNewDeployment: deployment.isNewDeployment,
       execute,
       on,
       program,

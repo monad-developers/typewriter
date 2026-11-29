@@ -141,7 +141,7 @@ typewriter.on("mutation", (mutation) => {
 });
 ```
 
-The first start with a new `deployment` deploys the contract and `typewriter.migration` is `"created"`; later starts resume it and it is `"resumed"`. See [Deployment](https://github.com/monad-developers/typewriter/blob/main/docs/pages/docs/production/deployment.mdx) for running a deployment in production.
+The first start with a new `deployment` deploys the contract and `typewriter.isNewDeployment` is `true`; later starts resume it and it is `false`. See [Deployment](https://github.com/monad-developers/typewriter/blob/main/docs/pages/docs/production/deployment.mdx) for running a deployment in production.
 
 > The contract only executes settlements that one of its scheduler credentials authorizes (see [Scheduler](#scheduler)), and the server holds the scheduler's key. Because no one else can settle mutations, the server can simulate a mutation locally and trust the result will hold onchain — which is what lets it respond `accepted` before a block is produced.
 
@@ -526,7 +526,7 @@ function schedulerRemoveCredential(
     SchedulerAuthorization calldata authorization
 ) external;
 
-function schedulerNonce() external view returns (uint256);
+function schedulerNonceUsed(uint256 nonce) external view returns (bool);
 ```
 
 A credential of any role authorizes `execute` if it has not been removed or
@@ -543,8 +543,8 @@ Execute(bytes32 fromExecutionHash,bytes32 toExecutionHash,uint40 timestamp,addre
 `schedulerAddCredential` and `schedulerRemoveCredential` are authorized the
 same way, over `SchedulerAddCredential(uint40 expiration,uint8 keyType,uint8 role,bytes publicKey,uint256 nonce,uint40 deadline)`
 and `SchedulerRemoveCredential(uint64 credentialID,uint256 nonce,uint40 deadline)`,
-with expirations checked at the block's timestamp. Each takes the next
-`schedulerNonce()` and a `deadline` (`0` for none). The signer must be an
+with expirations checked at the block's timestamp. Each takes a nonce that no
+other change has used, in any order, and a `deadline` (`0` for none). The signer must be an
 `Issuer` or a `Root` with a higher role than the credential it adds or
 removes: an issuer manages executors, and a root manages any role. As with
 accounts, a credential's ID is its array index.
@@ -600,7 +600,7 @@ use:
 ### Server runtime
 
 The server entry point exports `createTypewriter`. Its handle contains `state`,
-`accounts`, `schema`, `manifest`, `address`, `migration`, `execute`, and `on`. The runtime stops when
+`accounts`, `schema`, `manifest`, `address`, `isNewDeployment`, `execute`, and `on`. The runtime stops when
 the process receives `SIGINT` or `SIGTERM`, and the process exits if the
 runtime fails.
 
@@ -641,14 +641,14 @@ The Solidity entrypoint must be importable by Bun and belong to a Foundry projec
 
 An invalid value throws when the server module loads.
 
-#### `typewriter.address` and `typewriter.migration`
+#### `typewriter.address` and `typewriter.isNewDeployment`
 
 ```ts
 typewriter.address: Address;
-typewriter.migration: "created" | "resumed";
+typewriter.isNewDeployment: boolean;
 ```
 
-`address` is the deployment's contract. `migration` is `"created"` on a deployment's first start, which deploys the contract, and `"resumed"` on later starts, so an app can seed a new deployment once.
+`address` is the deployment's contract. `isNewDeployment` is `true` on a deployment's first start, which deploys the contract, and `false` on later starts, so an app can seed a new deployment once.
 
 #### `typewriter.manifest`
 

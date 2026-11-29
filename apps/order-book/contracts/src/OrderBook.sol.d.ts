@@ -41,15 +41,15 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly label: "scheduler";
         readonly offset: 0;
         readonly slot: "4";
-        readonly type: "t_struct(Scheduler)157_storage";
+        readonly type: "t_struct(Scheduler)159_storage";
       },
       {
-        readonly astId: 44668;
+        readonly astId: 44667;
         readonly contract: "src/OrderBook.sol:OrderBook";
         readonly label: "state";
         readonly offset: 0;
         readonly slot: "7";
-        readonly type: "t_struct(State)44185_storage";
+        readonly type: "t_struct(State)44184_storage";
       },
     ];
     readonly types: {
@@ -64,11 +64,11 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly numberOfBytes: "32";
         readonly base: "t_struct(Credential)15_storage";
       };
-      readonly "t_array(t_struct(Order)44205_storage)dyn_storage": {
+      readonly "t_array(t_struct(Order)44204_storage)dyn_storage": {
         readonly encoding: "dynamic_array";
         readonly label: "struct Order[]";
         readonly numberOfBytes: "32";
-        readonly base: "t_struct(Order)44205_storage";
+        readonly base: "t_struct(Order)44204_storage";
       };
       readonly "t_array(t_struct(QueuedMutation)803_storage)dyn_storage": {
         readonly encoding: "dynamic_array";
@@ -81,6 +81,11 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly label: "struct SchedulerCredential[]";
         readonly numberOfBytes: "32";
         readonly base: "t_struct(SchedulerCredential)148_storage";
+      };
+      readonly t_bool: {
+        readonly encoding: "inplace";
+        readonly label: "bool";
+        readonly numberOfBytes: "1";
       };
       readonly t_bytes32: {
         readonly encoding: "inplace";
@@ -116,12 +121,12 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly numberOfBytes: "32";
         readonly value: "t_struct(Account)26_storage";
       };
-      readonly "t_mapping(t_bytes32,t_struct(Account)44194_storage)": {
+      readonly "t_mapping(t_bytes32,t_struct(Account)44193_storage)": {
         readonly encoding: "mapping";
         readonly key: "t_bytes32";
         readonly label: "mapping(bytes32 => struct Account)";
         readonly numberOfBytes: "32";
-        readonly value: "t_struct(Account)44194_storage";
+        readonly value: "t_struct(Account)44193_storage";
       };
       readonly "t_mapping(t_uint192,t_uint64)": {
         readonly encoding: "mapping";
@@ -130,19 +135,26 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly numberOfBytes: "32";
         readonly value: "t_uint64";
       };
-      readonly "t_mapping(t_uint64,t_struct(Instrument)44228_storage)": {
+      readonly "t_mapping(t_uint256,t_bool)": {
+        readonly encoding: "mapping";
+        readonly key: "t_uint256";
+        readonly label: "mapping(uint256 => bool)";
+        readonly numberOfBytes: "32";
+        readonly value: "t_bool";
+      };
+      readonly "t_mapping(t_uint64,t_struct(Instrument)44227_storage)": {
         readonly encoding: "mapping";
         readonly key: "t_uint64";
         readonly label: "mapping(uint64 => struct Instrument)";
         readonly numberOfBytes: "32";
-        readonly value: "t_struct(Instrument)44228_storage";
+        readonly value: "t_struct(Instrument)44227_storage";
       };
-      readonly "t_mapping(t_uint64,t_struct(Tick)44239_storage)": {
+      readonly "t_mapping(t_uint64,t_struct(Tick)44238_storage)": {
         readonly encoding: "mapping";
         readonly key: "t_uint64";
         readonly label: "mapping(uint64 => struct Tick)";
         readonly numberOfBytes: "32";
-        readonly value: "t_struct(Tick)44239_storage";
+        readonly value: "t_struct(Tick)44238_storage";
       };
       readonly "t_struct(Account)26_storage": {
         readonly encoding: "inplace";
@@ -175,13 +187,13 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
           },
         ];
       };
-      readonly "t_struct(Account)44194_storage": {
+      readonly "t_struct(Account)44193_storage": {
         readonly encoding: "inplace";
         readonly label: "struct Account";
         readonly numberOfBytes: "64";
         readonly members: readonly [
           {
-            readonly astId: 44189;
+            readonly astId: 44188;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "balances";
             readonly offset: 0;
@@ -189,12 +201,12 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_mapping(t_address,t_uint256)";
           },
           {
-            readonly astId: 44193;
+            readonly astId: 44192;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "orders";
             readonly offset: 0;
             readonly slot: "1";
-            readonly type: "t_array(t_struct(Order)44205_storage)dyn_storage";
+            readonly type: "t_array(t_struct(Order)44204_storage)dyn_storage";
           },
         ];
       };
@@ -237,13 +249,13 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
           },
         ];
       };
-      readonly "t_struct(Instrument)44228_storage": {
+      readonly "t_struct(Instrument)44227_storage": {
         readonly encoding: "inplace";
         readonly label: "struct Instrument";
         readonly numberOfBytes: "160";
         readonly members: readonly [
           {
-            readonly astId: 44207;
+            readonly astId: 44206;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "base";
             readonly offset: 0;
@@ -251,7 +263,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_address";
           },
           {
-            readonly astId: 44209;
+            readonly astId: 44208;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "quote";
             readonly offset: 0;
@@ -259,7 +271,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_address";
           },
           {
-            readonly astId: 44211;
+            readonly astId: 44210;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "baseLotExp";
             readonly offset: 20;
@@ -267,7 +279,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint8";
           },
           {
-            readonly astId: 44213;
+            readonly astId: 44212;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "quoteLotExp";
             readonly offset: 21;
@@ -275,7 +287,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint8";
           },
           {
-            readonly astId: 44215;
+            readonly astId: 44214;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "bestBid";
             readonly offset: 22;
@@ -283,7 +295,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44217;
+            readonly astId: 44216;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "bestAsk";
             readonly offset: 0;
@@ -291,30 +303,30 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44222;
+            readonly astId: 44221;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "bids";
             readonly offset: 0;
             readonly slot: "3";
-            readonly type: "t_mapping(t_uint64,t_struct(Tick)44239_storage)";
+            readonly type: "t_mapping(t_uint64,t_struct(Tick)44238_storage)";
           },
           {
-            readonly astId: 44227;
+            readonly astId: 44226;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "asks";
             readonly offset: 0;
             readonly slot: "4";
-            readonly type: "t_mapping(t_uint64,t_struct(Tick)44239_storage)";
+            readonly type: "t_mapping(t_uint64,t_struct(Tick)44238_storage)";
           },
         ];
       };
-      readonly "t_struct(Order)44205_storage": {
+      readonly "t_struct(Order)44204_storage": {
         readonly encoding: "inplace";
         readonly label: "struct Order";
         readonly numberOfBytes: "32";
         readonly members: readonly [
           {
-            readonly astId: 44196;
+            readonly astId: 44195;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "quantity";
             readonly offset: 0;
@@ -322,7 +334,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44198;
+            readonly astId: 44197;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "instrumentId";
             readonly offset: 8;
@@ -330,7 +342,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44200;
+            readonly astId: 44199;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "price";
             readonly offset: 16;
@@ -338,7 +350,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44202;
+            readonly astId: 44201;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "tickVolume";
             readonly offset: 24;
@@ -346,7 +358,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint32";
           },
           {
-            readonly astId: 44204;
+            readonly astId: 44203;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "side";
             readonly offset: 28;
@@ -394,7 +406,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
           },
         ];
       };
-      readonly "t_struct(Scheduler)157_storage": {
+      readonly "t_struct(Scheduler)159_storage": {
         readonly encoding: "inplace";
         readonly label: "struct Scheduler";
         readonly numberOfBytes: "96";
@@ -416,12 +428,12 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint256";
           },
           {
-            readonly astId: 156;
+            readonly astId: 158;
             readonly contract: "src/OrderBook.sol:OrderBook";
-            readonly label: "nonce";
+            readonly label: "usedNonces";
             readonly offset: 0;
             readonly slot: "2";
-            readonly type: "t_uint256";
+            readonly type: "t_mapping(t_uint256,t_bool)";
           },
         ];
       };
@@ -464,36 +476,36 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
           },
         ];
       };
-      readonly "t_struct(State)44185_storage": {
+      readonly "t_struct(State)44184_storage": {
         readonly encoding: "inplace";
         readonly label: "struct State";
         readonly numberOfBytes: "64";
         readonly members: readonly [
           {
-            readonly astId: 44179;
+            readonly astId: 44178;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "accounts";
             readonly offset: 0;
             readonly slot: "0";
-            readonly type: "t_mapping(t_bytes32,t_struct(Account)44194_storage)";
+            readonly type: "t_mapping(t_bytes32,t_struct(Account)44193_storage)";
           },
           {
-            readonly astId: 44184;
+            readonly astId: 44183;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "instruments";
             readonly offset: 0;
             readonly slot: "1";
-            readonly type: "t_mapping(t_uint64,t_struct(Instrument)44228_storage)";
+            readonly type: "t_mapping(t_uint64,t_struct(Instrument)44227_storage)";
           },
         ];
       };
-      readonly "t_struct(Tick)44239_storage": {
+      readonly "t_struct(Tick)44238_storage": {
         readonly encoding: "inplace";
         readonly label: "struct Tick";
         readonly numberOfBytes: "64";
         readonly members: readonly [
           {
-            readonly astId: 44230;
+            readonly astId: 44229;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "quantity";
             readonly offset: 0;
@@ -501,7 +513,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44232;
+            readonly astId: 44231;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "remainingQuantity";
             readonly offset: 8;
@@ -509,7 +521,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44234;
+            readonly astId: 44233;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "volume";
             readonly offset: 16;
@@ -517,7 +529,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint32";
           },
           {
-            readonly astId: 44236;
+            readonly astId: 44235;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "prev";
             readonly offset: 20;
@@ -525,7 +537,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint64";
           },
           {
-            readonly astId: 44238;
+            readonly astId: 44237;
             readonly contract: "src/OrderBook.sol:OrderBook";
             readonly label: "next";
             readonly offset: 0;

@@ -1,4 +1,4 @@
-import { Data, Duration, Effect } from "effect";
+import { Data, Duration, Effect, Result } from "effect";
 import { type Address, ContractAddress, Hash, Hex } from "ox";
 import type { TypewriterApp } from "./config";
 import type { Db } from "./db";
@@ -35,12 +35,6 @@ export class DeploymentError extends Data.TaggedError("DeploymentError")<{
   message: string;
   cause?: unknown;
 }> {}
-
-/**
- * Whether this start deployed the contract (`created`), or resumed a
- * deployment that already existed (`resumed`).
- */
-export type Migration = "created" | "resumed";
 
 /**
  * The scheduler credentials that a deployment typewriter creates starts with,
@@ -114,7 +108,8 @@ export function creationCodeHash(bytecode: Hex.Hex): Hex.Hex {
 
 export type ResolvedDeployment = {
   address: Address.Address;
-  migration: Migration;
+  /** Whether this start deployed the contract, rather than resumed it. */
+  isNewDeployment: boolean;
   /**
    * The block that the deployment landed in, when this start sent it, so the
    * runtime starts no earlier.
@@ -165,7 +160,7 @@ export function resolveDeployment(
       yield* logDeployment("Resumed deployment", app, recorded.address);
       return {
         address: recorded.address,
-        migration: "resumed" as const,
+        isNewDeployment: false,
         deployedIn: undefined,
       };
     }
@@ -174,7 +169,7 @@ export function resolveDeployment(
       yield* logDeployment("Resumed deployment", app, existing);
       return {
         address: existing,
-        migration: "resumed" as const,
+        isNewDeployment: false,
         deployedIn: undefined,
       };
     }
@@ -255,7 +250,7 @@ export function resolveDeployment(
     );
     return {
       address,
-      migration: "created" as const,
+      isNewDeployment: true,
       deployedIn: Hex.toBigInt(receipt.blockNumber),
     };
   });
@@ -276,8 +271,9 @@ function logDeployment(
 }
 
 /**
- * Signs the deployment's transaction from the relayer, sends it to every
- * provider, and polls for its receipt.
+ * Signs the deployment's transaction from the relayer, and sends it to every
+ * provider with `eth_sendRawTransactionSync`, which answers with its receipt.
+ * If none does in time, polls for the receipt instead.
  */
 function sendFromRelayer(
   app: TypewriterApp,
@@ -313,17 +309,23 @@ function sendFromRelayer(
         }),
     });
     const hash = Hash.keccak256(signed);
-    yield* rpc
-      .requestAll({ method: "eth_sendRawTransaction", params: [signed] })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new DeploymentError({
-              message: `Failed to send ${what} (${hash})`,
-              cause,
-            }),
-        ),
-      );
+    // Each provider answers with the receipt once the transaction lands.
+    const sent = yield* rpc
+      .requestAll({ method: "eth_sendRawTransactionSync", params: [signed] })
+      .pipe(Effect.result);
+    if (Result.isSuccess(sent)) return sent.success;
+
+    // No receipt: every provider rejected the transaction, or timed out
+    // before it landed. Only a provider that knows it can still land it.
+    const pending = yield* rpc
+      .request({ method: "eth_getTransactionByHash", params: [hash] })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (pending === null) {
+      return yield* new DeploymentError({
+        message: `Failed to send ${what} (${hash})`,
+        cause: sent.failure,
+      });
+    }
     const poll = Effect.gen(function* () {
       while (true) {
         const receipt = yield* rpc.request({

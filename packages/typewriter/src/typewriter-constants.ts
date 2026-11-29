@@ -201,9 +201,9 @@ export const TYPEWRITER_ABI = [
   },
   {
     type: "function",
-    name: "schedulerNonce",
-    inputs: [],
-    outputs: [{ name: "", type: "uint256" }],
+    name: "schedulerNonceUsed",
+    inputs: [{ name: "nonce", type: "uint256" }],
+    outputs: [{ name: "", type: "bool" }],
     stateMutability: "view",
   },
   {

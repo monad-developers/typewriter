@@ -87,7 +87,7 @@ struct SchedulerCredential {
 struct Scheduler {
     SchedulerCredential[] credentials;
     uint256 rootCredentials;
-    uint256 nonce;
+    mapping(uint256 nonce => bool) usedNonces;
 }
 
 struct SchedulerAuthorization {
@@ -117,7 +117,7 @@ error SchedulerCredentialNotFound(uint64 credentialID);
 error SchedulerCredentialExpired(uint64 credentialID, uint40 expiration);
 error SchedulerRoleDenied(uint64 signerID, SchedulerRole signerRole, SchedulerRole role);
 error LastRootSchedulerCredential(uint64 credentialID);
-error InvalidSchedulerNonce(uint256 expected, uint256 received);
+error SchedulerNonceUsed(uint256 nonce);
 error SchedulerDeadlineExpired(uint40 deadline);
 
 uint256 constant MAX_SETTLEMENT_DELAY = 60;
@@ -533,15 +533,14 @@ abstract contract Typewriter {
         emit SchedulerCredentialRemoved(credentialID);
     }
 
-    function schedulerNonce() external view returns (uint256) {
-        return scheduler.nonce;
+    function schedulerNonceUsed(uint256 nonce) external view returns (bool) {
+        return scheduler.usedNonces[nonce];
     }
 
     function _useSchedulerNonce(uint256 nonce, uint40 deadline) private {
-        uint256 expected = scheduler.nonce;
-        if (nonce != expected) revert InvalidSchedulerNonce(expected, nonce);
+        if (scheduler.usedNonces[nonce]) revert SchedulerNonceUsed(nonce);
         if (deadline != 0 && block.timestamp > deadline) revert SchedulerDeadlineExpired(deadline);
-        scheduler.nonce = expected + 1;
+        scheduler.usedNonces[nonce] = true;
     }
 
     function _checkSchedulerRole(uint64 signerID, SchedulerRole signerRole, SchedulerRole role) private pure {

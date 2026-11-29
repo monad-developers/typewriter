@@ -40,15 +40,15 @@ export const STORAGE_LAYOUT = {
       label: "scheduler",
       offset: 0,
       slot: "4",
-      type: "t_struct(Scheduler)157_storage",
+      type: "t_struct(Scheduler)159_storage",
     },
     {
-      astId: 2489,
+      astId: 2488,
       contract: "src/Assessment.sol:Assessment",
       label: "state",
       offset: 0,
       slot: "7",
-      type: "t_struct(State)2357_storage",
+      type: "t_struct(State)2356_storage",
     },
   ],
   types: {
@@ -69,6 +69,11 @@ export const STORAGE_LAYOUT = {
       label: "struct SchedulerCredential[]",
       numberOfBytes: "32",
       base: "t_struct(SchedulerCredential)148_storage",
+    },
+    t_bool: {
+      encoding: "inplace",
+      label: "bool",
+      numberOfBytes: "1",
     },
     t_bytes32: {
       encoding: "inplace",
@@ -103,6 +108,13 @@ export const STORAGE_LAYOUT = {
       label: "mapping(uint192 => uint64)",
       numberOfBytes: "32",
       value: "t_uint64",
+    },
+    "t_mapping(t_uint256,t_bool)": {
+      encoding: "mapping",
+      key: "t_uint256",
+      label: "mapping(uint256 => bool)",
+      numberOfBytes: "32",
+      value: "t_bool",
     },
     "t_mapping(t_uint256,t_bytes32)": {
       encoding: "mapping",
@@ -220,7 +232,7 @@ export const STORAGE_LAYOUT = {
         },
       ],
     },
-    "t_struct(Scheduler)157_storage": {
+    "t_struct(Scheduler)159_storage": {
       encoding: "inplace",
       label: "struct Scheduler",
       numberOfBytes: "96",
@@ -242,12 +254,12 @@ export const STORAGE_LAYOUT = {
           type: "t_uint256",
         },
         {
-          astId: 156,
+          astId: 158,
           contract: "src/Assessment.sol:Assessment",
-          label: "nonce",
+          label: "usedNonces",
           offset: 0,
           slot: "2",
-          type: "t_uint256",
+          type: "t_mapping(t_uint256,t_bool)",
         },
       ],
     },
@@ -290,13 +302,13 @@ export const STORAGE_LAYOUT = {
         },
       ],
     },
-    "t_struct(State)2357_storage": {
+    "t_struct(State)2356_storage": {
       encoding: "inplace",
       label: "struct State",
       numberOfBytes: "64",
       members: [
         {
-          astId: 2352,
+          astId: 2351,
           contract: "src/Assessment.sol:Assessment",
           label: "accumulator",
           offset: 0,
@@ -304,7 +316,7 @@ export const STORAGE_LAYOUT = {
           type: "t_bytes32",
         },
         {
-          astId: 2356,
+          astId: 2355,
           contract: "src/Assessment.sol:Assessment",
           label: "slots",
           offset: 0,

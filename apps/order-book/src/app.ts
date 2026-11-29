@@ -61,8 +61,8 @@ export const app = await createTypewriter(OrderBook, {
 });
 
 console.log(
-  `${app.migration === "created" ? "Deployed" : "Resumed"} the order book at ${app.address} on chain ${app.manifest.chainId}`,
+  `${app.isNewDeployment ? "Deployed" : "Resumed"} the order book at ${app.address} on chain ${app.manifest.chainId}`,
 );
 
 // A new deployment starts empty: list the instruments and fund the makers.
-if (app.migration === "created") await seed(app.manifest, app.execute);
+if (app.isNewDeployment) await seed(app.manifest, app.execute);

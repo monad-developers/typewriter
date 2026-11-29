@@ -30,6 +30,7 @@ import {
     RemoveCredential,
     SchedulerAuthorization,
     SchedulerCredential,
+    SchedulerNonceUsed,
     SchedulerRole,
     SchedulerRoleDenied,
     Typewriter,
@@ -173,6 +174,10 @@ contract AccountTest {
     uint64 constant ROOT_ID = 0;
     uint64 constant ISSUER_ID = 1;
     uint64 constant EXECUTOR_ID = 2;
+    /**
+     * The last nonce a scheduler credential change in a test used.
+     */
+    uint256 _schedulerNonce;
 
     function setUp() public {
         harness = new AccountHarness();
@@ -620,6 +625,29 @@ contract AccountTest {
         _expectConstructorRevert(credentials, abi.encodeWithSelector(EmptyPublicKey.selector));
     }
 
+    function test_schedulerNonce_cannotBeReused() external {
+        SchedulerCredential memory executor = _schedulerCredential(NEW_PK, SchedulerRole.Executor, 0);
+        uint256 nonce = 7;
+        bytes memory call = abi.encodeCall(
+            nativeHarness.schedulerAddCredential,
+            (
+                executor,
+                nonce,
+                0,
+                SchedulerAuthorization(
+                    ROOT_ID, _signSecp256k1(ROOT_PK, nativeHarness.schedulerAddCredentialDigest(executor, nonce, 0))
+                )
+            )
+        );
+        (bool ok,) = address(nativeHarness).call(call);
+        if (!ok || !nativeHarness.schedulerNonceUsed(nonce)) revert("add failed");
+
+        (bool replayed, bytes memory ret) = address(nativeHarness).call(call);
+        if (replayed || keccak256(ret) != keccak256(abi.encodeWithSelector(SchedulerNonceUsed.selector, nonce))) {
+            revert("replay not rejected");
+        }
+    }
+
     function test_issuer_managesExecutorsOnly() external {
         SchedulerCredential memory executor = _schedulerCredential(NEW_PK, SchedulerRole.Executor, 0);
         _schedulerAddCredential(executor, ISSUER_ID, ISSUER_PK);
@@ -741,7 +769,7 @@ contract AccountTest {
         internal
         returns (bool, bytes memory)
     {
-        uint256 nonce = nativeHarness.schedulerNonce();
+        uint256 nonce = ++_schedulerNonce;
         bytes memory signature =
             _signSecp256k1(privateKey, nativeHarness.schedulerAddCredentialDigest(credential, nonce, 0));
         return address(nativeHarness)
@@ -757,7 +785,7 @@ contract AccountTest {
         internal
         returns (bool, bytes memory)
     {
-        uint256 nonce = nativeHarness.schedulerNonce();
+        uint256 nonce = ++_schedulerNonce;
         bytes memory signature =
             _signSecp256k1(privateKey, nativeHarness.schedulerRemoveCredentialDigest(credentialID, nonce, 0));
         return address(nativeHarness)

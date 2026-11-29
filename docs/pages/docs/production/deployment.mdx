@@ -1,11 +1,12 @@
 # Deployment [Deploy the contract and run the server]
 
-In dev mode, Typewriter deploys your contract to a fresh local chain on every start. In production, it deploys the contract on the first start and resumes it on every start after, so there's no separate deploy step. To deploy:
+In dev mode, Typewriter deploys your contract to a fresh local chain on every start. In production, it deploys the contract on the first start and resumes it on every start after, so there's no separate deploy step.
 
-1. **Name the deployment.** See [deployments](#deployments).
-2. **Create the keys.** A cold root, a hot scheduler, and optionally a relayer; see [keys](#keys).
-3. **Fund the relayer.** It pays for the deployment and every settlement; see [relayer balance](#relayer-balance).
-4. **Start the server** with a Postgres database:
+## Before you deploy
+
+- **A deployment name.** See [deployments](#deployments).
+- **Scheduler credentials.** A cold root, a hot scheduler, and optionally a relayer; see [scheduler credentials](#scheduler-credentials).
+- **A funded relayer.** It pays for the deployment and every settlement; see [relayer balance](#relayer-balance).
 
 ```ts [src/index.ts]
 import { createTypewriter } from "typewriter";
@@ -27,70 +28,103 @@ const typewriter = await createTypewriter(Token, {
 
 A deployment is one contract on one chain, with the Postgres schema that records its mutations. Each deployment is identified by its name, `deployment`, which names both: the contract is deployed at an address derived from the name, and its tables live in a schema of the same name.
 
-- **A new name deploys.** On the first start, Typewriter deploys the contract and starts with empty state.
-- **An existing name resumes.** On every later start, Typewriter resumes the deployment from its schema.
-- **Changed contract code needs a new name.** A contract can't change once it's deployed, so Typewriter refuses to resume a deployment whose contract changed. The new deployment starts with empty state.
-
-Name deployments by app, chain, and version, such as `token_mainnet_1`. Names are lowercase letters, digits, and underscores.
-
-`typewriter.migration` is `"created"` on the start that deployed the contract, so you can seed a new deployment:
-
 ```ts [src/index.ts]
-if (typewriter.migration === "created") await seed(typewriter);
+const typewriter = await createTypewriter(Token, {
+  // Deploys a new contract on the first start, and resumes it on every start after.
+  deployment: "token_mainnet_1", // [!code focus]
+  // ...
+});
 ```
 
-### Rules
+- **A new name deploys.** On the first start, Typewriter deploys the contract and starts with empty state.
+- **An existing name resumes.** On every later start, Typewriter resumes the deployment from its schema.
+- **Changed contract code needs a new name.** A contract can't change once it's deployed, so Typewriter refuses to resume a deployment whose contract changed.
 
-### Restarts
+:::info
+Name deployments by app, chain, and version, such as `token_mainnet_1`. Names are lowercase letters, digits, and underscores.
+:::
 
-## Keys
+`typewriter.isNewDeployment` is `true` on the start that deployed the contract, so you can seed a new deployment:
 
-Typewriter uses three keys:
+```ts [src/index.ts]
+if (typewriter.isNewDeployment) await seed(typewriter);
+```
 
-- **The root** manages which schedulers the contract trusts. You need it only when you rotate the scheduler, so keep it cold, offline or in a KMS. Typewriter needs only its address.
+## Scheduler credentials
+
+Typewriter submits mutations onchain for your users, so they never need gas or a wallet of their own. Three keys control that:
+
+- **The root** manages which schedulers the contract trusts. You need it only when you rotate the scheduler, so keep it cold, offline or in a KMS. Typewriter needs only its public key.
 - **The scheduler** authorizes every settlement, so Typewriter holds it. Any viem `LocalAccount` works, including a KMS-backed one.
-- **The relayer** sends the settlements and pays their gas. It defaults to the scheduler. A separate relayer lets the scheduler stay a key that never holds funds.
+- **The relayer** sends the settlements and pays their gas. If no `relayer` is provided, Typewriter uses the `scheduler`. A separate relayer lets the scheduler stay a key that never holds funds.
 
-Don't use the root as the scheduler in production, since a leaked scheduler could then trust schedulers of its own. Use the relayer for Typewriter only, since Typewriter tracks its nonces and balance itself.
+Keeping the root apart from the scheduler makes a leaked or lost scheduler recoverable: the scheduler can only settle mutations, so the root can stop trusting it and trust a new one, without redeploying or losing state.
 
 ### Rotating the scheduler
 
-Trust the new scheduler before you stop trusting the old one. With [Foundry](https://getfoundry.sh)'s `cast`, using the root's wallet flags (`--ledger`, `--aws`, or others) to sign:
+The root only signs, and the relayer sends. Typewriter tracks the relayer's nonces and balance while it runs, so send the changes while Typewriter is stopped. The commands use [Foundry](https://getfoundry.sh)'s [`cast`](https://getfoundry.sh/cast/overview). Run them from your app's directory, with `TYPEWRITER` (the contract's address, `typewriter.address`), `CHAIN_ID`, `NEW_SCHEDULER`, and `OLD_CREDENTIAL_ID` set. The old scheduler's credential ID is in its startup log:
 
-1. **Trust the new scheduler.** Sign a `SchedulerAddCredential` with the root, and send it from any funded account other than the relayer:
-
-```bash
-NONCE=$(cast call $TYPEWRITER "schedulerNonce()(uint256)")
-KEY=$(cast abi-encode "f(address)" $NEW_SCHEDULER)
-# Executor (0), secp256k1 (2), never expires (0); no deadline (0)
-SIG=$(cast wallet sign --data "{
-  \"types\": {
-    \"EIP712Domain\": [{\"name\":\"name\",\"type\":\"string\"},{\"name\":\"version\",\"type\":\"string\"},{\"name\":\"chainId\",\"type\":\"uint256\"},{\"name\":\"verifyingContract\",\"type\":\"address\"}],
-    \"SchedulerAddCredential\": [{\"name\":\"expiration\",\"type\":\"uint40\"},{\"name\":\"keyType\",\"type\":\"uint8\"},{\"name\":\"role\",\"type\":\"uint8\"},{\"name\":\"publicKey\",\"type\":\"bytes\"},{\"name\":\"nonce\",\"type\":\"uint256\"},{\"name\":\"deadline\",\"type\":\"uint40\"}]
-  },
-  \"primaryType\": \"SchedulerAddCredential\",
-  \"domain\": {\"name\":\"Typewriter\",\"version\":\"1\",\"chainId\":$CHAIN_ID,\"verifyingContract\":\"$TYPEWRITER\"},
-  \"message\": {\"expiration\":0,\"keyType\":2,\"role\":0,\"publicKey\":\"$KEY\",\"nonce\":$NONCE,\"deadline\":0}
-}" --ledger)
-# The root's credential ID is 0.
-cast send $TYPEWRITER "schedulerAddCredential((uint40,uint8,uint8,bytes),uint256,uint40,(uint64,bytes))" \
-  "(0,2,0,$KEY)" $NONCE 0 "(0,$SIG)" --private-key $SENDER_PRIVATE_KEY
+```text [logs.txt]
+INFO  Using scheduler credential scheduler=0x... credential_id=1 relayer=0x...
 ```
 
-2. **Restart Typewriter with the new `scheduler`.**
-3. **Stop trusting the old scheduler.** Sign and send a `SchedulerRemoveCredential` the same way, with the message `{ credentialID, nonce, deadline }` and `schedulerRemoveCredential(uint64,uint256,uint40,(uint64,bytes))`. A new deployment's scheduler has credential ID `1`; later ones are in the contract's `SchedulerCredentialAdded` events.
+1. **Prepare the changes:** trust the new scheduler, and stop trusting the old one. Typewriter can keep running.
+
+```bash [prepare-rotate.sh]
+bun -e "
+  import { serializeTypedData } from 'viem';
+  import {
+    SchedulerRole,
+    schedulerAddCredentialTypedData,
+    schedulerRemoveCredentialTypedData,
+    secp256k1SchedulerCredential,
+  } from 'typewriter';
+
+  const deployment = { address: '$TYPEWRITER', chainId: $CHAIN_ID };
+  const credential = secp256k1SchedulerCredential('$NEW_SCHEDULER', SchedulerRole.Executor);
+  await Bun.write('add.json', serializeTypedData(schedulerAddCredentialTypedData({ ...deployment, credential })));
+  await Bun.write('remove.json', serializeTypedData(schedulerRemoveCredentialTypedData({ ...deployment, credentialID: ${OLD_CREDENTIAL_ID}n })));
+"
+```
+
+2. **Sign them with the root**, with its wallet flag, such as `--ledger` or `--aws`:
+
+```bash [sign-rotate.sh]
+ADD_SIGNATURE=$(cast wallet sign --ledger --data --from-file add.json)
+REMOVE_SIGNATURE=$(cast wallet sign --ledger --data --from-file remove.json)
+```
+
+3. **Stop Typewriter.**
+4. **Send them from the relayer**, with its key or wallet flag. The root's credential, ID `0`, authorizes both:
+
+```bash [send-rotate.sh]
+calldata() {
+  bun -e "
+    import { schedulerCredentialCalldata } from 'typewriter';
+    console.log(schedulerCredentialCalldata(await Bun.file('$1').json(), { credentialID: 0n, signature: '$2' }));
+  "
+}
+cast send $TYPEWRITER "$(calldata add.json $ADD_SIGNATURE)" --private-key $RELAYER_PRIVATE_KEY
+cast send $TYPEWRITER "$(calldata remove.json $REMOVE_SIGNATURE)" --private-key $RELAYER_PRIVATE_KEY
+```
+
+5. **Start Typewriter with the new `scheduler`.**
+
+If `relayer` isn't set, the scheduler is the relayer: send from the old scheduler, and fund the new one before you start.
 
 ### Rotating the relayer
 
 1. Fund the new relayer.
-2. Stop Typewriter, and wait until the old relayer has no pending transactions.
+2. Stop Typewriter.
 3. Start it with the new `relayer`.
 
 ## Relayer balance
 
-The relayer pays for every settlement, so it needs a balance at all times. Typewriter logs it at startup, and about once a minute:
+The relayer pays for every settlement, so it needs a balance at all times. Use it only for Typewriter: Typewriter tracks the relayer's nonces and gas spending itself, so a transaction sent from it anywhere else takes a nonce Typewriter expects to use, and stops Typewriter when it sees the balance drop by more than its own fees.
 
-```text
+Typewriter logs the balance at startup, and about once a minute:
+
+```text [logs.txt]
 INFO  Relayer balance relayer=0x... balance_mon=12.5 spent_mon=0.03 runway_settlements=4166
 ```
 
@@ -98,5 +132,3 @@ INFO  Relayer balance relayer=0x... balance_mon=12.5 spent_mon=0.03 runway_settl
 
 - **The balance can't pay for one settlement of the most gas**, 30 million gas at the current fees. Startup fails the same way.
 - **Something else spends from the relayer.** A higher balance than expected is logged as `Relayer was topped up`.
-
-Alert on a low `runway_settlements`, on `Failed settlement broadcast` warnings, and on the process exiting.

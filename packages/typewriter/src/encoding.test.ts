@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { AbiParameters, Hash, Hex, Signature } from "ox";
 import {
+  decodeFunctionData,
   encodeAbiParameters,
   encodeFunctionData,
   hashTypedData,
   keccak256,
   recoverTypedDataAddress,
+  serializeTypedData,
   toHex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -20,6 +22,9 @@ import {
   encodeSchedulerCredentials,
   encodeSecp256k1PublicKey,
   encodeSecp256k1Signature,
+  schedulerAddCredentialTypedData,
+  schedulerCredentialCalldata,
+  schedulerRemoveCredentialTypedData,
   secp256k1SchedulerCredential,
 } from "./encoding";
 import {
@@ -27,8 +32,6 @@ import {
   EXECUTE_EIP712_TYPES,
   KeyType,
   ROOT_PERMISSIONS,
-  SCHEDULER_ADD_CREDENTIAL_EIP712_TYPES,
-  SCHEDULER_REMOVE_CREDENTIAL_EIP712_TYPES,
   SchedulerRole,
   TYPEWRITER_ABI,
   TYPEWRITER_EIP712_DOMAIN,
@@ -281,12 +284,15 @@ test("scheduler credential changes hash as the types Typewriter.sol pins", () =>
   } as const;
 
   expect(
-    hashTypedData({
-      domain: DOMAIN,
-      types: SCHEDULER_ADD_CREDENTIAL_EIP712_TYPES,
-      primaryType: "SchedulerAddCredential",
-      message: { ...credential, nonce: 5n, deadline: 77 },
-    }),
+    hashTypedData(
+      schedulerAddCredentialTypedData({
+        address: DOMAIN.verifyingContract,
+        chainId: DOMAIN.chainId,
+        credential,
+        nonce: 5n,
+        deadline: 77,
+      }),
+    ),
   ).toBe(
     digestOf(
       "SchedulerAddCredential(uint40 expiration,uint8 keyType,uint8 role,bytes publicKey,uint256 nonce,uint40 deadline)",
@@ -302,12 +308,15 @@ test("scheduler credential changes hash as the types Typewriter.sol pins", () =>
     ),
   );
   expect(
-    hashTypedData({
-      domain: DOMAIN,
-      types: SCHEDULER_REMOVE_CREDENTIAL_EIP712_TYPES,
-      primaryType: "SchedulerRemoveCredential",
-      message: { credentialID: 4n, nonce: 5n, deadline: 77 },
-    }),
+    hashTypedData(
+      schedulerRemoveCredentialTypedData({
+        address: DOMAIN.verifyingContract,
+        chainId: DOMAIN.chainId,
+        credentialID: 4n,
+        nonce: 5n,
+        deadline: 77,
+      }),
+    ),
   ).toBe(
     digestOf(
       "SchedulerRemoveCredential(uint64 credentialID,uint256 nonce,uint40 deadline)",
@@ -444,4 +453,60 @@ test("encodeBatchArg builds a structured batch value", () => {
     batch.mutationData[1]!,
   );
   expect(decodedMarket).toEqual(marketResolved.params);
+});
+
+test("schedulerCredentialCalldata sends the change that was signed, from the typed data or its JSON", () => {
+  const authorization = { credentialID: 0n, signature: "0x1234" } as const;
+  const deployment = { address: DOMAIN.verifyingContract, chainId: 10 };
+  const add = schedulerAddCredentialTypedData({
+    ...deployment,
+    credential: {
+      expiration: 99,
+      keyType: KeyType.Secp256k1,
+      role: SchedulerRole.Executor,
+      publicKey: "0x0102",
+    },
+  });
+  const remove = schedulerRemoveCredentialTypedData({
+    ...deployment,
+    credentialID: 4n,
+    deadline: 77,
+  });
+
+  // A file holds it serialized, with its numbers as strings.
+  expect(
+    schedulerCredentialCalldata(
+      JSON.parse(serializeTypedData(add)),
+      authorization,
+    ),
+  ).toBe(schedulerCredentialCalldata(add, authorization));
+  expect(
+    schedulerCredentialCalldata(
+      JSON.parse(serializeTypedData(remove)),
+      authorization,
+    ),
+  ).toBe(schedulerCredentialCalldata(remove, authorization));
+
+  expect(
+    decodeFunctionData({
+      abi: TYPEWRITER_ABI,
+      data: schedulerCredentialCalldata(add, authorization),
+    }).args,
+  ).toEqual([
+    {
+      expiration: 99,
+      keyType: KeyType.Secp256k1,
+      role: SchedulerRole.Executor,
+      publicKey: "0x0102",
+    },
+    add.message.nonce,
+    0,
+    authorization,
+  ]);
+  expect(
+    decodeFunctionData({
+      abi: TYPEWRITER_ABI,
+      data: schedulerCredentialCalldata(remove, authorization),
+    }).args,
+  ).toEqual([4n, remove.message.nonce, 77, authorization]);
 });

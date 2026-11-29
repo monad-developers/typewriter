@@ -52,8 +52,13 @@ export type {
 export { MigrationError } from "./db-migrate";
 export type { TypewriterMutationSchema } from "./db-schema";
 export { DbError } from "./db-transport";
-export { DeploymentError, type Migration } from "./deploy";
-export { secp256k1SchedulerCredential } from "./encoding";
+export { DeploymentError } from "./deploy";
+export {
+  schedulerAddCredentialTypedData,
+  schedulerCredentialCalldata,
+  schedulerRemoveCredentialTypedData,
+  secp256k1SchedulerCredential,
+} from "./encoding";
 export { BlockNotFoundError, type RpcError, RpcTimeoutError } from "./rpc";
 export { NoDataReturnedError } from "./rpc-request";
 export {
@@ -67,6 +72,7 @@ export {
   SCHEDULER_ADD_CREDENTIAL_EIP712_TYPES,
   SCHEDULER_REMOVE_CREDENTIAL_EIP712_TYPES,
   SchedulerRole,
+  TYPEWRITER_ABI,
   TYPEWRITER_EIP712_DOMAIN,
 } from "./typewriter-constants";
 export {
@@ -225,7 +231,7 @@ export function createTypewriter<
         schema: typewriter.schema,
         manifest: typewriter.manifest,
         address: typewriter.address,
-        migration: typewriter.migration,
+        isNewDeployment: typewriter.isNewDeployment,
         execute,
         on,
       } as Result);
