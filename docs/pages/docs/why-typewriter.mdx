@@ -5,30 +5,30 @@
 - **Custom sequencing**. Applications choose the order their mutations execute in ([FIFO or batch](/docs/concepts/executing#ordering)).
 - **Fast confirmations**. Mutations are accepted within milliseconds, long before they finalize onchain.
 - **Built-in, modern account system**. Credential management, parallel nonce lanes, expirations, permissions, and EIP-712 authorization with P-256 keys, passkeys, or Ethereum keys.
-- **Gas sponsorship**. Users sign application mutations while the server pays for settlement transactions.
-- **Thousands of mutations per second**. One server accepts thousands of mutations per second, and settles each one onchain.
+- **Gas sponsorship**. Users sign application mutations while Typewriter pays for the transactions that settle them.
+- **Thousands of mutations per second**. One Typewriter process accepts thousands of mutations per second, and settles each one onchain.
 - **No intermediaries**. No third party services required to run. End-to-end control over what users experience and powerful local development.
 
 ## Mutations, not transactions
 
-A mutation is the framework equivalent of a transaction, but unlike a transaction it is not submitted directly onchain. Instead mutations are submitted to an application server where they can be reordered and accepted quickly, then eventually made durable with onchain execution.
+A mutation is the framework equivalent of a transaction, but unlike a transaction it is not submitted directly onchain. Instead mutations are submitted to Typewriter, which orders and accepts them quickly, then makes them durable with onchain execution.
 
-Users sign mutations, not transactions; in normal operation Typewriter, running on your server, submits the transactions to the chain. Typewriter executes each mutation against its own copy of the contract's state, and once it knows the mutation will succeed onchain it responds `accepted`, before a transaction is created, signed, or submitted.
+Users sign mutations, not transactions; in normal operation Typewriter submits the transactions to the chain. Typewriter executes each mutation against its own copy of the contract's state, and once it knows the mutation will succeed onchain it responds `accepted`, before a transaction is created, signed, or submitted.
 
 ## Trust model
 
-The server is trusted for day-to-day ordering and availability, but it does not control user funds.
+Typewriter is trusted for day-to-day ordering and availability, but it does not control user funds.
 
-| The server can | The server can't |
+| Typewriter can | Typewriter can't |
 | --- | --- |
 | Choose the order of mutations | Create or change a mutation; every one carries the user's signature |
 | Delay a mutation, or stop serving entirely | Run a mutation differently from the contract; the chain executes the same Solidity |
 | Decline to accept a mutation | Censor a mutation indefinitely; users can [force include](/docs/production/force-inclusion) it |
 
-`accepted` is a promise from the server, not from the chain. A mutation is final once the block that contains it is finalized; see the [mutation lifecycle](/docs/concepts/executing#lifecycle).
+`accepted` is a promise from Typewriter, not from the chain. A mutation is final once the block that contains it is finalized; see the [mutation lifecycle](/docs/concepts/executing#lifecycle).
 
 ## Tradeoffs
 
-- **No external calls.** Mutations must execute the same on the server and onchain, so app code can't call other contracts. See [rules for mutation code](/docs/concepts/mutations#rules-for-mutation-code).
+- **No external calls.** Mutations must execute the same in Typewriter and onchain, so app code can't call other contracts. See [rules for mutation code](/docs/concepts/mutations#rules-for-mutation-code).
 - **Monad only.** Typewriter currently executes mutations under a Monad hardfork, and P-256 credentials rely on the chain's P-256 precompile. See [chain integration](/docs/production/chain-integration#supported-chains).
 - **Not audited.** Do not use Typewriter with real funds without an independent audit.

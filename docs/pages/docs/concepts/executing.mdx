@@ -1,10 +1,10 @@
-# Executing mutations [Run mutations on your server and follow them to the chain]
+# Executing mutations [Accept mutations and follow them to the chain]
 
-On your server, pass each signed mutation your clients send to `typewriter.execute()`. The call resolves once Typewriter accepts the mutation, usually within milliseconds, and throws if Typewriter rejects it.
+Pass each signed mutation your clients send to `typewriter.execute()`. The call resolves once Typewriter accepts the mutation, usually within milliseconds, and throws if Typewriter rejects it.
 
 ## Start Typewriter
 
-When your server starts, call `createTypewriter` with your contract and config. It returns `typewriter`, the object you call `execute()` on.
+At startup, call `createTypewriter` with your contract and config. It returns `typewriter`, the object you call `execute()` on.
 
 ```ts [src/index.ts]
 import { createTypewriter } from "typewriter";
