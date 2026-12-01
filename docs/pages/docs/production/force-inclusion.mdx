@@ -10,6 +10,7 @@ Force inclusion has two steps:
 ```solidity
 function enqueue(uint8 mutation, bytes calldata mutationData, bytes calldata authorizationData) external returns (uint256);
 function forceExecute(uint256 index) external;
+event ForceExecuted(uint256 index);
 ```
 
 :::note

@@ -1,6 +1,6 @@
 import { Deferred, Effect, Schedule, type Scope, Stream } from "effect";
 import { ChildProcess, type ChildProcessSpawner } from "effect/process";
-import { Hex } from "ox";
+import { Hash, Hex } from "ox";
 import {
   makeHttpTransport,
   type RpcRequest,
@@ -264,6 +264,21 @@ export function makeChain(
           const params = (request.params ?? []) as unknown[];
 
           switch (request.method) {
+            // A node that has a transaction, or its nonce used, answers so.
+            case "eth_sendRawTransaction":
+              return yield* transport.request(request).pipe(
+                retry,
+                Effect.catchIf(
+                  (error) =>
+                    error instanceof RpcResponseError &&
+                    /already imported|nonce too low/.test(
+                      String(error.error.message),
+                    ),
+                  () =>
+                    Effect.succeed(Hash.keccak256((params as [Hex.Hex])[0])),
+                ),
+                Effect.orDie,
+              );
             case "eth_blockNumber":
               return Hex.fromNumber(blocks.get(head)!.number);
             case "eth_getBlockByNumber": {

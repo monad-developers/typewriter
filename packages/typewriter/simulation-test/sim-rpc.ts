@@ -23,10 +23,13 @@ export function makeSimTransport({
   plan,
   chain,
   index,
+  onSent,
 }: {
   plan: Plan;
   chain: Chain;
   index: number;
+  /** Called when the chain has a transaction the runtime sent, before the runtime has its answer. */
+  onSent?: () => void;
 }): RpcTransport {
   const origin = `sim-${index}`;
   const {
@@ -105,6 +108,7 @@ export function makeSimTransport({
         return Hash.keccak256((request.params as [Hex.Hex])[0]);
       }
       const result = yield* read(request);
+      if (method === "eth_sendRawTransaction") onSent?.();
       if (draw < errorRate + applyThenErrorRate) return yield* injected();
       if (slowRate > 0) {
         // Its own generator, so seeds without slow requests draw as before.

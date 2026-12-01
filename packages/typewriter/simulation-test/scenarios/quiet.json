@@ -34,7 +34,10 @@
       "order": "batch",
       "batchIntervalMs": 50,
       "batchOrder": ["A", "B"]
-    }
+    },
+    "crashes": 0,
+    "crashIntervalMs": 1000,
+    "downtimesMs": [[0, 1]]
   },
   "transports": [
     {

@@ -2,6 +2,9 @@ import type { KeyType } from "../src/client";
 import { EXPIRATION_MARGIN } from "../src/typewriter-constants";
 import { Rng } from "./random";
 
+/** The contract's `FORCE_INCLUSION_DELAY`, after which anyone can force-execute an enqueue. */
+export const FORCE_INCLUSION_DELAY_S = 300;
+
 /** `[value, weight]`: a draw picks a value with probability proportional to its weight. */
 export type Weighted<value> = [value, number][];
 
@@ -88,6 +91,21 @@ export type Plan = {
           batchIntervalMs: number;
           batchOrder: ["A", "B"] | ["B", "A"];
         };
+    /**
+     * How many times the runtime crashes. Each time a new one starts on the
+     * same database and chain, and the client calls again every `execute`
+     * that was in flight.
+     */
+    crashes: number;
+    /** The mean virtual time between crashes. */
+    crashIntervalMs: number;
+    /**
+     * How long the runtime stays down. Past `EXPIRATION_MARGIN`, the
+     * settlements it left in flight land too late, and finite expirations
+     * pass. Past `FORCE_INCLUSION_DELAY_S`, the client force-executes the
+     * enqueues the runtime has not.
+     */
+    downtimesMs: Weighted<number>;
   };
   transports: TransportPlan[];
   db: {
@@ -203,6 +221,18 @@ export function makePlan(seed: string): Plan {
             ["B", "A"],
           ] as (["A", "B"] | ["B", "A"])[]),
         },
+    crashes: at("typewriter.crashes").pick([0, 0, 1, 3, 10]),
+    crashIntervalMs: at("typewriter.crashIntervalMs").pick([
+      1_000, 10_000, 100_000,
+    ]),
+    downtimesMs: [
+      [0, 2],
+      [2_000, 1],
+      [(EXPIRATION_MARGIN + 5) * 1_000, 1],
+      // Past the force-inclusion delay, so the client force-executes its
+      // enqueues while the runtime is down.
+      [(FORCE_INCLUSION_DELAY_S + 30) * 1_000, 1],
+    ],
   };
 
   const transports = Array.from(

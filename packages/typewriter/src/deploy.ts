@@ -2,7 +2,7 @@ import { Data, Duration, Effect, Result } from "effect";
 import { type Address, ContractAddress, Hash, Hex } from "ox";
 import type { TypewriterApp } from "./config";
 import type { Db } from "./db";
-import { type MigrationError, readMetadata } from "./db-migrate";
+import { createSchema, type MigrationError, readMetadata } from "./db-migrate";
 import type { DbError } from "./db-transport";
 import {
   encodeSchedulerCredentials,
@@ -10,7 +10,7 @@ import {
 } from "./encoding";
 import { TX_GAS_LIMIT_CAP } from "./gas";
 import { Rpc, type RpcError } from "./rpc";
-import { requestNonce } from "./rpc-request";
+import { requestBlock, requestNonce } from "./rpc-request";
 import {
   MAX_FEE_PER_GAS,
   MAX_PRIORITY_FEE_PER_GAS,
@@ -118,15 +118,16 @@ export type ResolvedDeployment = {
 };
 
 /**
- * The deployment named `app.deployment`: the one its schema recorded, else the
- * app deployed through `CREATE2_DEPLOYER` with a salt from the name.
- * That address is the same on every attempt, so a contract already there is
- * the one an earlier start sent before it could record it.
+ * The deployment named `app.deployment`. A schema without one records it
+ * first, with its first checkpoint at a final block before the contract
+ * exists, and then the app is deployed through `CREATE2_DEPLOYER` with a salt
+ * from the name. That address is the same on every attempt, so a start that
+ * stopped before its deployment landed is followed by one that deploys it.
  *
  * @dev The caller must hold `db.lock(deploymentLockKey(app.deployment))`.
  * @param existing - Internal, for the simulation only, whose chain mines only
- * once the runtime has started: a contract it deployed itself, which an empty
- * schema resumes instead of deploying.
+ * once the runtime has started: a contract it deployed itself after the
+ * genesis block, which an empty schema records instead of deploying.
  */
 export function resolveDeployment(
   app: TypewriterApp,
@@ -140,12 +141,19 @@ export function resolveDeployment(
   return Effect.gen(function* () {
     const rpc = yield* Rpc;
     const name = app.deployment;
+    const initcode = deploymentInitcode(
+      app.bytecode,
+      genesisCredentials(app.root, app.scheduler.address),
+    );
+    const salt = deploymentSalt(name);
+    const deterministic = deploymentAddress(salt, initcode);
     const recorded = yield* readMetadata(
       db,
       app.deployment,
       app.typewriterSchema,
     );
 
+    let address: Address.Address;
     if (recorded !== undefined) {
       if (recorded.chainId !== app.chainId) {
         return yield* new DeploymentError({
@@ -157,46 +165,59 @@ export function resolveDeployment(
           message: `${app.contractName} changed since deployment ${name} was deployed at ${recorded.address}; to deploy the new code, use a new config.deployment`,
         });
       }
-      yield* logDeployment("Resumed deployment", app, recorded.address);
-      return {
-        address: recorded.address,
-        isNewDeployment: false,
-        deployedIn: undefined,
-      };
+      address = recorded.address;
+    } else {
+      address = existing ?? deterministic;
+      if (existing === undefined) {
+        const [codeThere, deployerCode] = yield* Effect.all(
+          [address, CREATE2_DEPLOYER].map((at) =>
+            rpc.request({ method: "eth_getCode", params: [at, "latest"] }),
+          ),
+          { concurrency: "unbounded" },
+        );
+        // The schema has no deployment, but the chain does: the database was
+        // wiped or is another one.
+        if (codeThere !== "0x") {
+          return yield* new DeploymentError({
+            message: `${app.contractName} is already deployed at ${address} for deployment ${name}, but schema ${name} doesn't record it; restore the database, or use a new config.deployment`,
+          });
+        }
+        if (deployerCode === "0x") {
+          return yield* new DeploymentError({
+            message: `Chain ${app.chainId} lacks the standard CREATE2 deployer at ${CREATE2_DEPLOYER}, which Typewriter deploys ${app.contractName} through`,
+          });
+        }
+      }
+      // The contract has no code at a final block before it is sent, so the
+      // runtime sees every enqueue from it on.
+      const block = yield* requestBlock(
+        existing === undefined ? "finalized" : 0n,
+      );
+      yield* createSchema(
+        db,
+        app.deployment,
+        app.typewriterSchema,
+        app.mutationSchema,
+        {
+          address,
+          chainId: app.chainId,
+          creationCodeHash: creationCodeHash(app.bytecode),
+        },
+        block,
+      );
     }
 
-    if (existing !== undefined) {
-      yield* logDeployment("Resumed deployment", app, existing);
-      return {
-        address: existing,
-        isNewDeployment: false,
-        deployedIn: undefined,
-      };
+    const deployed = yield* rpc.request({
+      method: "eth_getCode",
+      params: [address, "latest"],
+    });
+    if (deployed !== "0x") {
+      yield* logDeployment("Resumed deployment", app, address);
+      return { address, isNewDeployment: false, deployedIn: undefined };
     }
-
-    const initcode = deploymentInitcode(
-      app.bytecode,
-      genesisCredentials(app.root, app.scheduler.address),
-    );
-    const salt = deploymentSalt(name);
-    const address = deploymentAddress(salt, initcode);
-
-    const [codeThere, deployerCode] = yield* Effect.all(
-      [address, CREATE2_DEPLOYER].map((at) =>
-        rpc.request({ method: "eth_getCode", params: [at, "latest"] }),
-      ),
-      { concurrency: "unbounded" },
-    );
-    // The schema has no deployment, but the chain does: the database was
-    // wiped or is another one, or an earlier start crashed after deploying.
-    if (codeThere !== "0x") {
+    if (address.toLowerCase() !== deterministic.toLowerCase()) {
       return yield* new DeploymentError({
-        message: `${app.contractName} is already deployed at ${address} for deployment ${name}, but schema ${name} doesn't record it; restore the database, or use a new config.deployment`,
-      });
-    }
-    if (deployerCode === "0x") {
-      return yield* new DeploymentError({
-        message: `Chain ${app.chainId} lacks the standard CREATE2 deployer at ${CREATE2_DEPLOYER}, which Typewriter deploys ${app.contractName} through`,
+        message: `Deployment ${name} is recorded at ${address}, which has no code, but this config deploys to ${deterministic}; restore the config it was deployed with, or use a new config.deployment`,
       });
     }
 

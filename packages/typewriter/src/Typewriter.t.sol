@@ -45,6 +45,7 @@ interface Vm {
     function signP256(uint256 privateKey, bytes32 digest) external returns (bytes32 r, bytes32 s);
     function publicKeyP256(uint256 privateKey) external returns (uint256 x, uint256 y);
     function warp(uint256 timestamp) external;
+    function expectEmit(address emitter) external;
 }
 
 contract AccountHarness {
@@ -553,6 +554,8 @@ contract AccountTest {
 
         bytes32 fromExecutionHash = nativeHarness.executionHash();
         bytes32 toExecutionHash = _accumulate(fromExecutionHash, 0, abi.encode(setValue), abi.encode(authorization));
+        vm.expectEmit(address(nativeHarness));
+        emit Typewriter.Settled(toExecutionHash);
         nativeHarness.execute(
             fromExecutionHash,
             uint40(block.timestamp),
@@ -605,6 +608,8 @@ contract AccountTest {
         );
 
         vm.warp(1000 + 5 minutes);
+        vm.expectEmit(address(nativeHarness));
+        emit Typewriter.ForceExecuted(queuedIndex);
         nativeHarness.forceExecute(queuedIndex);
         require(nativeHarness.value() == 77, "force executed");
 

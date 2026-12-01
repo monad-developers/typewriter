@@ -35,8 +35,12 @@ export type Expected = {
   resubmissionErrors: string[];
 };
 
-/** What `execute` returned: nothing, or the name of its error, such as `InvalidNonce`. */
-export type Result = { error?: string };
+/**
+ * What `execute` returned: nothing, or the name of its error, such as
+ * `InvalidNonce`. `calls` is how many times the client called it: once, and
+ * again after each crash of the runtime that interrupted it.
+ */
+export type Result = { error?: string; calls: number };
 
 /** One mutation the client submitted. */
 export type Submission = {
@@ -48,6 +52,12 @@ export type Submission = {
   resubmitted: boolean;
   /** What `execute` returned: for the submission, then for its resubmission. */
   results: Result[];
+  /**
+   * Whether the runtime holds the mutation, so it must execute unless it is
+   * dropped: its `execute` succeeded, or a crash interrupted it and its row
+   * is in the database.
+   */
+  held: boolean;
   /** The `enqueue` transaction. */
   transactionHash: Hex.Hex | undefined;
 };
@@ -58,6 +68,74 @@ export type Reorg = {
   replaced: Hex.Hex[];
   timestamp: number;
 };
+
+/** A crash of the runtime, as how many events the run had recorded by then. */
+export type Crash = {
+  mutationEvents: number;
+  batchEvents: number;
+  blockEvents: number;
+};
+
+/**
+ * What a mutation event is to its mutation. A call of `execute` is `received`,
+ * then `refused` or `accepted`. A mutation the runtime accepted and then
+ * rejected, when it executed again after a settlement reverted, is `dropped`.
+ */
+export type Lifecycle =
+  | "received"
+  | "refused"
+  | "accepted"
+  | "dropped"
+  | "included"
+  | "finalized";
+
+const EXPIRED = [
+  "AuthorizationExpired",
+  "CredentialExpired",
+  "MutationExpiresTooSoonError",
+];
+
+/** Tells each mutation event's {@link Lifecycle}, from the events before it. */
+export function makeLifecycles() {
+  // The calls of each key that the runtime has received and not answered.
+  const waiting = new Map<string, number>();
+  return {
+    /** A crash answers no call. */
+    crash: () => waiting.clear(),
+    of: (event: MutationEvent): Lifecycle => {
+      if (event.status === "included" || event.status === "finalized") {
+        return event.status;
+      }
+      const key = mutationKey(event.authorization);
+      const calls = waiting.get(key) ?? 0;
+      if (event.status === "received") {
+        waiting.set(key, calls + 1);
+        return "received";
+      }
+      // Only an expiry drops a mutation, and only when no call is waiting.
+      if (
+        event.status === "rejected" &&
+        calls === 0 &&
+        EXPIRED.includes(errorName(event.error))
+      ) {
+        return "dropped";
+      }
+      // A mutation that executes again is accepted again, with no call.
+      if (calls > 0) waiting.set(key, calls - 1);
+      return event.status === "rejected" ? "refused" : "accepted";
+    },
+  };
+}
+
+/** The {@link Lifecycle} of each of the run's mutation events. */
+export function lifecycles(run: Run): Lifecycle[] {
+  const lifecycle = makeLifecycles();
+  const crashes = new Set(run.crashes.map((crash) => crash.mutationEvents));
+  return run.mutationEvents.map((event, i) => {
+    if (crashes.has(i)) lifecycle.crash();
+    return lifecycle.of(event);
+  });
+}
 
 /** The chain's latest block right after the runtime rejected a mutation as expired. */
 export type ExpiryCheck = {
@@ -82,6 +160,7 @@ export type Run = {
   blockEvents: BlockEvent<"fifo" | "batch", AssessmentMutations>[];
   reorgs: Reorg[];
   expiryChecks: ExpiryCheck[];
+  crashes: Crash[];
 };
 
 export function makeRun(): Run {
@@ -92,6 +171,7 @@ export function makeRun(): Run {
     blockEvents: [],
     reorgs: [],
     expiryChecks: [],
+    crashes: [],
   };
 }
 

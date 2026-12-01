@@ -712,7 +712,7 @@ contract App is Typewriter {
       "state.total = Amount.unwrap(Amount.wrap(1) + Amount.wrap(2));",
     ),
     modifier: error("Helpers.later();"),
-    executionIndex: error("state.total = executionIndex;"),
+    executionHash: error("state.total = uint256(executionHash);"),
     accounts: error("state.total = accounts[accountID].rootCredentials;"),
     nestedExecute: error('_execute(0, "", "", 0);'),
     allowed: error(
@@ -725,7 +725,7 @@ contract App is Typewriter {
       "attached": "Helpers.time uses \`block.prevrandao\`, which can differ between offchain and onchain execution",
       "call": "Helpers.time uses \`block.prevrandao\`, which can differ between offchain and onchain execution",
       "dispatch": "App.dispatch uses \`msg.sender\`, which can differ between offchain and onchain execution",
-      "executionIndex": "App.dispatch uses Typewriter's \`executionIndex\`, which only Typewriter may read or change",
+      "executionHash": "App.dispatch uses Typewriter's \`executionHash\`, which only Typewriter may read or change",
       "modifier": "Helpers.onlyLater uses \`block.basefee\`, which can differ between offchain and onchain execution",
       "nestedExecute": "App.dispatch uses Typewriter's \`_execute\`, which only Typewriter may read or change",
       "operator": "addAmounts uses inline assembly, which typewriter can't check; write it in Solidity",

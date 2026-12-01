@@ -62,7 +62,7 @@ export function requestBlock<includeTransactions extends boolean = false>(
 function requestTypewriterView(
   address: Address.Address,
   blockHash: Hash,
-  functionName: "executionIndex" | "executionHash",
+  functionName: "executionHash",
 ): Effect.Effect<Hex.Hex, RpcError | NoDataReturnedError, Rpc> {
   return Effect.gen(function* () {
     const rpc = yield* Rpc;
@@ -90,15 +90,6 @@ function requestTypewriterView(
 
     return result;
   });
-}
-
-export function requestExecutionIndex(
-  address: Address.Address,
-  blockHash: Hash,
-): Effect.Effect<bigint, RpcError | NoDataReturnedError, Rpc> {
-  return requestTypewriterView(address, blockHash, "executionIndex").pipe(
-    Effect.map(Hex.toBigInt),
-  );
 }
 
 export function requestExecutionHash(

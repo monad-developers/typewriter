@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { Duration, Effect, Schedule } from "effect";
+import { Duration, Effect, Schedule, Semaphore } from "effect";
 import {
   builder,
   type CompiledStatement,
@@ -41,10 +41,13 @@ export function makeSimDbTransport({
   plan,
   transport,
   io,
+  onApplied,
 }: {
   plan: Plan;
   transport: DbTransport;
   io: SimScheduler["io"];
+  /** Called when Postgres has run a transaction, before the runtime has its answer. */
+  onApplied?: () => void;
 }): DbTransport {
   const {
     latencyMs: [latencyMin, latencyMax],
@@ -62,6 +65,7 @@ export function makeSimDbTransport({
   const gate = <a, e>(effect: Effect.Effect<a, e>, key: string) =>
     Effect.gen(function* () {
       const exit = yield* Effect.exit(io(effect));
+      onApplied?.();
       const occurrence = occurrences.get(key) ?? 0;
       occurrences.set(key, occurrence + 1);
       const random = new Rng(plan.seed, `db:latency:${key}:${occurrence}`);
@@ -111,8 +115,12 @@ export function makeSimDbTransport({
     });
   };
 
-  // One runtime runs per simulation, so the lock is never contended.
-  const lock: DbTransport["lock"] = () => Effect.succeed(Effect.never);
+  // Runtimes of one simulation share the transport, so a lock in memory makes
+  // one that starts wait for the last to stop, as the advisory lock does. The
+  // session is the whole transport: a runtime stops before another starts.
+  const held = Semaphore.makeUnsafe(1);
+  const lock: DbTransport["lock"] = () =>
+    Semaphore.takeScoped(held, 1).pipe(Effect.as({ run, lost: Effect.never }));
 
   return { run, lock };
 }

@@ -1,7 +1,8 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { SQL } from "bun";
-import { eq } from "drizzle-orm";
+import { eq, getTableColumns, sql } from "drizzle-orm";
+import type { PgTable } from "drizzle-orm/pg-core";
 import {
   Cause,
   Clock,
@@ -14,10 +15,11 @@ import {
   Layer,
   Logger,
   Option,
+  Queue,
   Random,
   Scope,
 } from "effect";
-import { Hash, Hex } from "ox";
+import { AbiFunction, Hash, Hex } from "ox";
 import { decodeEventLog } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { KeyType } from "../src/client";
@@ -34,7 +36,11 @@ import type { RpcRequest } from "../src/rpc-transport";
 import { loadSolidityApp } from "../src/sol-build";
 import { createTypewriterEffect } from "../src/typewriter";
 import { EXPIRATION_MARGIN, TYPEWRITER_ABI } from "../src/typewriter-constants";
-import type { ExecuteError, ProgramError } from "../src/typewriter-errors";
+import type {
+  CreateTypewriterError,
+  ExecuteError,
+  ProgramError,
+} from "../src/typewriter-errors";
 import {
   createAccount,
   deploy,
@@ -56,14 +62,15 @@ import {
 } from "./assessment-constants";
 import { type Chain, makeChain } from "./chain";
 import { makeSimClock } from "./clock";
-import { makePlan, type Plan } from "./plan";
+import { FORCE_INCLUSION_DELAY_S, makePlan, type Plan } from "./plan";
 import { Rng } from "./random";
 import {
   deepFreeze,
   errorName,
+  lifecycles,
+  makeLifecycles,
   makeRun,
   mutationKey,
-  type Result,
   type Run,
   type Submission,
 } from "./run";
@@ -143,6 +150,7 @@ const CLIENT = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
  * and the block, so an estimated limit can run out.
  */
 const ENQUEUE_GAS = Hex.fromNumber(1_000_000);
+const FORCE_EXECUTE = AbiFunction.fromAbi(TYPEWRITER_ABI, "forceExecute");
 
 /**
  * A database of its own for the run. It is dropped when the run passes, and
@@ -302,8 +310,25 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
   const feeRandom = new Rng(plan.seed, "fees");
   /** Blocks left in the current base fee surge. */
   let surgeBlocks = 0;
+  // What a crash waits for, so that it comes while the runtime has yet to
+  // learn that a transaction it sent, or wrote, is there, or before it can
+  // settle an enqueue, which a long downtime leaves for the client to
+  // force-execute.
+  const crashPoints: Record<
+    "sent" | "applied" | "enqueued",
+    (() => void) | undefined
+  > = {
+    sent: undefined,
+    applied: undefined,
+    enqueued: undefined,
+  };
   const transports = plan.transports.map((_, index) =>
-    makeSimTransport({ plan, chain: simChain, index }),
+    makeSimTransport({
+      plan,
+      chain: simChain,
+      index,
+      onSent: () => crashPoints.sent?.(),
+    }),
   ) as [
     ReturnType<typeof makeSimTransport>,
     ...ReturnType<typeof makeSimTransport>[],
@@ -311,16 +336,28 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
 
   // What the run recorded, for `validate`.
   const run = makeRun();
-  // Every mutation with events ends finalized or rejected once, and so does
-  // every resubmission. The run drains when all of them have.
-  const settlementsWanted =
-    signers.length +
-    steps.reduce(
-      (sum, step) =>
-        sum + (step.via === "execute" ? (step.resubmit ? 2 : 1) : 0),
-      0,
-    );
-  let settlements = 0;
+  const lifecycle = makeLifecycles();
+  // Of each mutation: whether it is final, and the events at which the
+  // runtime last accepted and last dropped it.
+  const progress = new Map<
+    string,
+    { finalized: boolean; acceptedAt: number; droppedAt: number }
+  >();
+  const submissionByKey = new Map<string, Submission>();
+  // The submissions through `execute` that have not ended. One ends when
+  // each `execute` returned, and, if the runtime accepted it, it is final or
+  // dropped. The run drains when the client has submitted every step and
+  // none is left.
+  const open = new Set<Submission>();
+  let submitted = false;
+  const ended = (submission: Submission) => {
+    const { key, results, resubmitted } = submission;
+    if (results[0] === undefined) return false;
+    if (resubmitted && results[1] === undefined) return false;
+    if (!submission.held) return true;
+    const { finalized, acceptedAt, droppedAt } = progress.get(key)!;
+    return finalized || droppedAt > acceptedAt;
+  };
   // The enqueues the run still waits on to land, or to execute.
   const pendingEnqueues = new Set<string>();
   // The virtual time of the last mutation event, or force-executed enqueue.
@@ -340,19 +377,25 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
   );
   const world = Effect.gen(function* () {
     // A failure of any fiber in the set fails the run.
-    const fibers = yield* FiberSet.make<void, ProgramError>();
+    const fibers = yield* FiberSet.make<
+      void,
+      ProgramError | CreateTypewriterError
+    >();
     // Reads started by event listeners, which the drain waits for.
     const listenerChecks = yield* FiberSet.make<void, never>();
     const runListenerCheck = yield* FiberSet.runtime(listenerChecks)<never>();
     yield* FiberSet.run(fibers, FiberSet.join(listenerChecks));
 
-    beforeRuntime = memoryInUse();
-    const typewriter = yield* createTypewriterEffect<
+    const worldScope = yield* Scope.Scope;
+    const createTypewriter = createTypewriterEffect<
       AssessmentStorage,
       AssessmentMutations,
       "fifo" | "batch"
     >(app, app.address);
-    startedRuntime = memoryInUse();
+    /** The runtime. A crash replaces it. */
+    let typewriter: Effect.Success<typeof createTypewriter>;
+    /** Crashes the runtime: its fibers stop where they are, and nothing it holds in memory survives. */
+    let stop: Effect.Effect<void> = Effect.void;
 
     /**
      * Records the chain's latest block right after the runtime rejected a
@@ -374,12 +417,21 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       });
 
     const drained = yield* Deferred.make<void>();
-    yield* typewriter.on("mutation", (event) => {
+    /** Records that `submission` ended, or has yet to. */
+    const settle = (submission: Submission | undefined) => {
+      if (submission === undefined || submission.via !== "execute") return;
+      if (ended(submission)) open.delete(submission);
+      else open.add(submission);
+      if (submitted && open.size === 0) {
+        Deferred.doneUnsafe(drained, Effect.void);
+      }
+    };
+    const onMutation = (event: Run["mutationEvents"][number]) => {
       // A listener can look up the signup as soon as it sees acceptance.
       if (event.status === "accepted" && event.name === "CreateAccount") {
+        const table = typewriter.schema.createaccount_mutations;
         runListenerCheck(
           Effect.gen(function* () {
-            const table = typewriter.schema.createaccount_mutations;
             const [row] = yield* scheduler
               .io(
                 db.run(
@@ -398,8 +450,19 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
           }),
         );
       }
-      run.mutationEvents.push(event);
-      progressedAt = clock.currentTimeMillisUnsafe();
+      const at = run.mutationEvents.push(event) - 1;
+      progressedAt = Math.max(progressedAt, clock.currentTimeMillisUnsafe());
+      const key = mutationKey(event.authorization);
+      const kind = lifecycle.of(event);
+      const state = progress.get(key) ?? {
+        finalized: false,
+        acceptedAt: -1,
+        droppedAt: -1,
+      };
+      progress.set(key, state);
+      if (kind === "accepted") state.acceptedAt = at;
+      if (kind === "dropped") state.droppedAt = at;
+      if (kind === "finalized") state.finalized = true;
       const margin =
         event.status !== "rejected"
           ? undefined
@@ -421,24 +484,52 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
           ),
         );
       }
-      if (event.status !== "finalized" && event.status !== "rejected") return;
-      settlements++;
-      if (settlements === settlementsWanted) {
-        Deferred.doneUnsafe(drained, Effect.void);
-      }
-    });
-    yield* typewriter.on("batch", (event) => {
-      run.batchEvents.push(event);
-    });
-    yield* typewriter.on("block", (event) => {
-      run.blockEvents.push(event);
-    });
-    // A listener may change its event, so each must get its own copy.
-    yield* typewriter.on("mutation", scribble);
-    yield* typewriter.on("batch", scribble);
-    yield* typewriter.on("block", scribble);
+      settle(submissionByKey.get(key));
+    };
 
-    yield* FiberSet.run(fibers, typewriter.program);
+    /** Starts a runtime on the database and the chain as they are. */
+    const start = Effect.gen(function* () {
+      const scope = yield* Scope.fork(worldScope);
+      const started = yield* createTypewriter.pipe(
+        Effect.provideService(Scope.Scope, scope),
+      );
+      yield* started.on("mutation", onMutation);
+      yield* started.on("batch", (event) => {
+        run.batchEvents.push(event);
+      });
+      yield* started.on("block", (event) => {
+        run.blockEvents.push(event);
+      });
+      // A listener may change its event, so each must get its own copy.
+      yield* started.on("mutation", scribble);
+      yield* started.on("batch", scribble);
+      yield* started.on("block", scribble);
+      // The runtime stops when the chain went another way than revm, for a
+      // new one to start from the chain, as a supervisor would start it.
+      const program = yield* FiberSet.run(
+        fibers,
+        started.program.pipe(
+          Effect.catchTag("RestartRequiredError", (error) =>
+            Effect.logInfo("Restarting simulation runtime", error).pipe(
+              Effect.andThen(
+                Queue.offer(driver, {
+                  crash: true,
+                  restart: true,
+                  done: Deferred.makeUnsafe<void>(),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      typewriter = started;
+      stop = Fiber.interrupt(program).pipe(
+        Effect.andThen(Scope.close(scope, Exit.void)),
+      );
+    });
+    beforeRuntime = memoryInUse();
+    yield* start;
+    startedRuntime = memoryInUse();
     yield* FiberSet.run(
       fibers,
       Effect.gen(function* () {
@@ -483,21 +574,172 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       }).pipe(Effect.forever),
     );
 
+    /** One `execute` of the client, which it calls again when a crash interrupts it. */
+    type Call = {
+      mutation: Mutation;
+      calls: number;
+      /** What the latest call returned, and the call after it if a crash interrupted it. */
+      placed: Deferred.Deferred<Placed>;
+    };
+    type Placed = {
+      fiber: Fiber.Fiber<Exit.Exit<void, ExecuteError>>;
+      next: Deferred.Deferred<Placed>;
+    };
+    // One fiber makes every call and every crash, in the order of this queue,
+    // so the runtime sees calls in submission order, and after a crash the
+    // interrupted calls again before any new one.
+    const driver = yield* Queue.unbounded<
+      | Call
+      | { crash: boolean; restart?: boolean; done: Deferred.Deferred<void> }
+    >();
+    /** The calls that have not returned, in call order. */
+    const calling = new Set<Call>();
+
     /**
-     * Starts `execute` of `mutation`. It runs here, not on the scheduler,
-     * until it first waits, so the runtime sees calls in submission order.
+     * Calls `execute` on the runtime. It runs here, not on the scheduler,
+     * until it first waits.
      */
-    const startExecute = (mutation: Mutation) =>
+    const place = (call: Call, placed: Deferred.Deferred<Placed>) =>
       Effect.gen(function* () {
         // The client may reuse what it sent, so the runtime must copy it.
-        const input = executeInput(structuredClone(mutation));
-        const fiber = yield* Effect.forkChild(
+        const input = executeInput(structuredClone(call.mutation));
+        const fiber = yield* Effect.forkIn(
           Effect.exit(typewriter.execute(input as never)),
+          worldScope,
           { startImmediately: true },
         );
         scribble(input);
-        return fiber;
+        call.calls++;
+        const next = yield* Deferred.make<Placed>();
+        call.placed = next;
+        yield* Deferred.succeed(placed, { fiber, next });
       });
+
+    const crashRandom = new Rng(plan.seed, "crashes");
+    /** Stops the runtime and starts another, after a drawn downtime unless it asked to restart. */
+    const crash = (restart: boolean) =>
+      Effect.gen(function* () {
+        const downMs = restart
+          ? 0
+          : crashRandom.weighted(plan.typewriter.downtimesMs);
+        yield* stop;
+        lifecycle.crash();
+        run.crashes.push({
+          mutationEvents: run.mutationEvents.length,
+          batchEvents: run.batchEvents.length,
+          blockEvents: run.blockEvents.length,
+        });
+        yield* Effect.logInfo(
+          restart
+            ? "Restarted simulation runtime"
+            : "Crashed simulation runtime",
+        ).pipe(Effect.annotateLogs({ down_ms: downMs, calls: calling.size }));
+        // Down is not time the runtime had to make progress in.
+        progressedAt += downMs;
+        yield* Effect.sleep(Duration.millis(downMs));
+        yield* start;
+        for (const call of [...calling]) yield* place(call, call.placed);
+      });
+
+    yield* FiberSet.run(
+      fibers,
+      Effect.gen(function* () {
+        const next = yield* Queue.take(driver);
+        if ("mutation" in next) {
+          calling.add(next);
+          yield* place(next, next.placed);
+        } else {
+          if (next.crash) yield* crash(next.restart === true);
+          yield* Deferred.succeed(next.done, undefined);
+        }
+      }).pipe(Effect.forever),
+    );
+    /** Waits for the driver to reach this point of its queue, after crashing the runtime if `crash`. */
+    const drive = (crash: boolean) =>
+      Effect.gen(function* () {
+        const done = yield* Deferred.make<void>();
+        yield* Queue.offer(driver, { crash, done });
+        yield* Deferred.await(done);
+      });
+    yield* FiberSet.run(
+      fibers,
+      Effect.gen(function* () {
+        for (let i = 0; i < plan.typewriter.crashes; i++) {
+          // From when the runtime is up again.
+          yield* Effect.sleep(
+            Duration.millis(
+              -Math.log(1 - crashRandom.next()) *
+                plan.typewriter.crashIntervalMs,
+            ),
+          );
+          // Then at once, or when the chain next has a settlement the
+          // runtime sent, the database a transaction it wrote, or the chain
+          // an enqueue the client sent.
+          const point = crashRandom.pick([
+            undefined,
+            "sent",
+            "applied",
+            "enqueued",
+          ] as const);
+          if (point !== undefined) {
+            const reached = yield* Deferred.make<void>();
+            crashPoints[point] = () => {
+              crashPoints[point] = undefined;
+              Deferred.doneUnsafe(reached, Effect.void);
+            };
+            yield* Deferred.await(reached);
+          }
+          // Once the run drains, the last runtime stays up for validation.
+          if (yield* Deferred.isDone(drained)) return;
+          yield* drive(true);
+        }
+      }),
+    );
+
+    /** Calls `execute` of `mutation`. Returns what it returned once no crash interrupted it. */
+    const call = (mutation: Mutation) =>
+      Effect.gen(function* () {
+        const call: Call = {
+          mutation,
+          calls: 0,
+          placed: yield* Deferred.make<Placed>(),
+        };
+        let { placed } = call;
+        yield* Queue.offer(driver, call);
+        return Effect.gen(function* () {
+          while (true) {
+            const { fiber, next } = yield* Deferred.await(placed);
+            const result = resultOf(yield* Fiber.join(fiber));
+            if (result.error !== "TypewriterStoppedError") {
+              calling.delete(call);
+              return { ...result, calls: call.calls };
+            }
+            placed = next;
+          }
+        });
+      });
+
+    /** Whether the mutation of `submission` has a row in its table. */
+    const hasRow = ({ mutation }: Submission) => {
+      const table = app.mutationSchema[
+        `${mutation.name.toLowerCase()}_mutations`
+      ] as PgTable;
+      const { authorization_account_id, authorization_nonce } =
+        getTableColumns(table);
+      const { accountID, nonce } = mutation.authorization;
+      return scheduler
+        .io(
+          db.run(
+            builder.execute<{ found: number }>(
+              sql`SELECT 1 AS found FROM ${table} WHERE ${authorization_account_id} = ${accountID} AND ${authorization_nonce} = ${nonce.toString()}`,
+            ),
+          ),
+        )
+        .pipe(
+          Effect.orDie,
+          Effect.map((rows) => rows.length > 0),
+        );
+    };
 
     /**
      * Executes `submission`, and again at once if it is resubmitted, and
@@ -505,22 +747,43 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
      */
     const execute = (submission: Submission) =>
       Effect.gen(function* () {
-        const first = yield* startExecute(submission.mutation);
+        const first = yield* call(submission.mutation);
         const second = submission.resubmitted
-          ? yield* startExecute(submission.mutation)
+          ? yield* call(submission.mutation)
           : undefined;
-        submission.results[0] = resultOf(yield* Fiber.join(first));
-        if (second !== undefined) {
-          submission.results[1] = resultOf(yield* Fiber.join(second));
-        }
+        const result = yield* first;
+        // A crash loses what `execute` would have returned, so the client
+        // looks for the mutation's row, as an app's client would.
+        submission.held =
+          result.error === undefined ||
+          (result.calls > 1 && (yield* hasRow(submission)));
+        submission.results[0] = result;
+        if (second !== undefined) submission.results[1] = yield* second;
+        settle(submission);
       });
 
     /** Sends `calldata` to `enqueue` from the client. Returns the transaction. */
     const enqueue = (calldata: Hex.Hex) =>
+      simChain
+        .request({
+          method: "eth_sendTransaction",
+          params: [
+            { from: CLIENT, to: app.address, data: calldata, gas: ENQUEUE_GAS },
+          ],
+        })
+        .pipe(Effect.tap(() => Effect.sync(() => crashPoints.enqueued?.())));
+
+    /** Sends `forceExecute` of `queueIndex` from the client. Returns the transaction. */
+    const forceExecute = (queueIndex: bigint) =>
       simChain.request({
         method: "eth_sendTransaction",
         params: [
-          { from: CLIENT, to: app.address, data: calldata, gas: ENQUEUE_GAS },
+          {
+            from: CLIENT,
+            to: app.address,
+            data: AbiFunction.encodeData(FORCE_EXECUTE, [queueIndex]),
+            gas: ENQUEUE_GAS,
+          },
         ],
       });
 
@@ -535,6 +798,8 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
         const { label, expected, mutation } = submission;
         const { expiration } = mutation.authorization;
         let settledAt: bigint | undefined;
+        /** The client's `forceExecute` of it, once the delay passed. */
+        let forcedBy: Hex.Hex | undefined;
         // A reorg can drop or move the enqueue and its settlement, so each
         // poll reads both again.
         while (true) {
@@ -586,6 +851,21 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
             queueEntrySlot(args.index),
           );
           if (settled === undefined) {
+            // Past the delay, anyone may force-execute it, as the client does
+            // when no settlement has: while the runtime is down.
+            if (
+              Number(latest.timestamp) >=
+              Number(args.enqueuedTimestamp) + FORCE_INCLUSION_DELAY_S
+            ) {
+              const sent =
+                forcedBy === undefined
+                  ? null
+                  : yield* simChain.request({
+                      method: "eth_getTransactionByHash",
+                      params: [forcedBy],
+                    });
+              if (sent === null) forcedBy = yield* forceExecute(args.index);
+            }
             // The contract rejects it in every block past its expiration.
             if (
               final &&
@@ -600,7 +880,37 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
           if (settled > head) continue;
           if (settled !== settledAt) {
             settledAt = settled;
-            progressedAt = clock.currentTimeMillisUnsafe();
+            progressedAt = Math.max(
+              progressedAt,
+              clock.currentTimeMillisUnsafe(),
+            );
+          }
+          // A force-execution has no events. Once the runtime's checkpoint
+          // passes its block, the runtime has replayed it.
+          if (forcedBy !== undefined) {
+            const receipt = yield* simChain.request({
+              method: "eth_getTransactionReceipt",
+              params: [forcedBy],
+            });
+            if (
+              receipt?.status === "0x1" &&
+              BigInt(receipt.blockNumber) === settled
+            ) {
+              const [checkpoint] = yield* scheduler
+                .io(
+                  db.run(
+                    builder.select().from(app.typewriterSchema.checkpoint),
+                  ),
+                )
+                .pipe(Effect.orDie);
+              if (
+                checkpoint !== undefined &&
+                checkpoint.block_number >= settled
+              ) {
+                break;
+              }
+              continue;
+            }
           }
           // The settlement has no mutation events, so wait for its block's.
           if (
@@ -623,22 +933,33 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
           key: mutationKey(mutation.authorization),
           via: "execute",
           mutation,
-          expected: { executes: true, errors: [], resubmissionErrors: [] },
+          expected: {
+            executes: true,
+            errors: [],
+            resubmissionErrors: ["AccountAlreadyExists"],
+          },
           resubmitted: false,
           results: [],
+          held: false,
           transactionHash: undefined,
         };
         run.submissions.push(submission);
+        submissionByKey.set(submission.key, submission);
+        open.add(submission);
         yield* execute(submission);
-        const [result] = submission.results;
-        if (result !== undefined && "error" in result) {
-          return yield* Effect.die(`${submission.label}: got ${result.error}`);
+        if (!submission.held) {
+          return yield* Effect.die(
+            `${submission.label}: got ${submission.results[0]?.error}`,
+          );
         }
       }
 
       // Each step comes from its own client, so a step does not wait for the
       // one before it to settle.
-      const executing: Fiber.Fiber<void, ProgramError>[] = [];
+      const executing: Fiber.Fiber<
+        void,
+        ProgramError | CreateTypewriterError
+      >[] = [];
       for (const step of steps) {
         yield* Effect.sleep(Duration.millis(step.delayMs));
         const mutation = deepFreeze(
@@ -656,9 +977,12 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
           expected: expect(step),
           resubmitted: step.resubmit,
           results: [],
+          held: false,
           transactionHash: undefined,
         };
         run.submissions.push(submission);
+        submissionByKey.set(submission.key, submission);
+        if (step.via === "execute") open.add(submission);
         if (
           step.mutation.name === "AddCredential" ||
           step.mutation.name === "RemoveCredential"
@@ -677,12 +1001,16 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
         }
       }
 
+      submitted = true;
+      settle(run.submissions[0]);
       yield* Deferred.await(drained);
-      // Every submitted execute must also return.
-      while (unreturned(run).length > 0 || pendingEnqueues.size > 0) {
+      // Every submitted execute has returned: a submission ends only then.
+      while (pendingEnqueues.size > 0) {
         yield* Effect.sleep(Duration.millis(plan.chain.blockTimeMs));
       }
       yield* FiberSet.awaitEmpty(listenerChecks);
+      // A crash in progress ends with a runtime up.
+      yield* drive(false);
       return typewriter;
     });
 
@@ -694,7 +1022,14 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
     Scope.provide(scope),
     Effect.provideService(
       Database,
-      makeDbClient(makeSimDbTransport({ plan, transport, io: scheduler.io })),
+      makeDbClient(
+        makeSimDbTransport({
+          plan,
+          transport,
+          io: scheduler.io,
+          onApplied: () => crashPoints.applied?.(),
+        }),
+      ),
     ),
     Effect.provide(layerRpc(transports)),
     Effect.provideService(Clock.Clock, clock),
@@ -736,7 +1071,30 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
     }
     if (next - progressedAt > plan.stallTimeoutMs) {
       return yield* Effect.die(
-        `stalled for ${plan.stallTimeoutMs}ms of virtual time, waiting on: ${[...unsettled(run), ...unreturned(run), ...pendingEnqueues].join(", ")}`,
+        `stalled for ${plan.stallTimeoutMs}ms of virtual time, waiting on: ${[...[...open].map(({ label }) => label), ...pendingEnqueues].join(", ")}\n${[
+          ...open,
+        ]
+          .slice(0, 3)
+          .map(
+            ({ label, key, results }) =>
+              `${label} (${key}): returned ${results.map(({ error }) => error ?? "ok").join(", ")}; events ${run.mutationEvents
+                .filter((event) => mutationKey(event.authorization) === key)
+                .map(({ status }) => status)
+                .join(", ")}; in block events ${run.blockEvents
+                .filter((event) =>
+                  ("mutations" in event
+                    ? event.mutations
+                    : "batches" in event
+                      ? event.batches.flatMap((batch) => batch.mutations)
+                      : []
+                  ).some(
+                    (mutation) => mutationKey(mutation.authorization) === key,
+                  ),
+                )
+                .map(({ number, status }) => `${number} ${status}`)
+                .join(", ")}`,
+          )
+          .join("\n")}`,
       );
     }
     clock.advanceTo(next);
@@ -760,30 +1118,18 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
     ordering: plan.typewriter.ordering,
   });
 
-  // Mutations accepted, then dropped when their settlement reverted in revm.
-  const accepted = new Set<string>();
-  let dropped = 0;
-  for (const event of run.mutationEvents) {
-    const key = mutationKey(event.authorization);
-    if (event.status === "accepted") accepted.add(key);
-    if (
-      event.status === "rejected" &&
-      accepted.has(key) &&
-      errorName(event.error) === "AuthorizationExpired"
-    ) {
-      dropped++;
-    }
-  }
+  // Accepted mutations that a later execution rejected.
+  const dropped = lifecycles(run).filter((kind) => kind === "dropped").length;
 
   const finalized = run.mutationEvents.filter(
     ({ status }) => status === "finalized",
   ).length;
   // Measured past `beforeRuntime`. The JS heap includes the harness's records,
   // which grow with the run; the native heap is revm's alone.
-  const ended = memoryInUse();
+  const memoryAtEnd = memoryInUse();
   const kb = (bytes: number) => Math.round(bytes / 1024);
   const since = (key: "heap" | "native") =>
-    [startedRuntime[key], ended[key]]
+    [startedRuntime[key], memoryAtEnd[key]]
       .map((bytes) => kb(bytes - beforeRuntime[key]))
       .join("->");
   yield* Effect.logInfo("Validated simulation run").pipe(
@@ -794,6 +1140,8 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       blocks: run.blockEvents.length,
       batches: run.batchEvents.length,
       reorgs: run.reorgs.length,
+      crashes: run.crashes.length,
+      force_executions: gas.forceExecutions,
       gas_used: gas.gasUsed,
       gas_limit: gas.gasLimit,
       duration: Math.round(performance.now() - validateStart),
@@ -801,7 +1149,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       ...(nativeInUse && {
         runtime_native_kb: since("native"),
         runtime_native_per_finalized_b: Math.round(
-          (ended.native - startedRuntime.native) / Math.max(finalized, 1),
+          (memoryAtEnd.native - startedRuntime.native) / Math.max(finalized, 1),
         ),
       }),
     }),
@@ -809,7 +1157,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
 });
 
 /** What `execute` returned, as the run records it. */
-function resultOf(exit: Exit.Exit<void, ExecuteError>): Result {
+function resultOf(exit: Exit.Exit<void, ExecuteError>): { error?: string } {
   if (Exit.isSuccess(exit)) return {};
   const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
   return {
@@ -841,32 +1189,6 @@ function queueEntrySlot(index: bigint): Hex.Hex {
     Hash.keccak256(Hex.fromNumber(BigInt(queue.slot), { size: 32 })),
   );
   return Hex.fromNumber(start + (index * BigInt(entry)) / 32n, { size: 32 });
-}
-
-/** The submissions the run still waits on for a final event. */
-function unsettled(run: Run): string[] {
-  const settled = new Map<string, number>();
-  for (const event of run.mutationEvents) {
-    if (event.status !== "finalized" && event.status !== "rejected") continue;
-    const key = mutationKey(event.authorization);
-    settled.set(key, (settled.get(key) ?? 0) + 1);
-  }
-  return run.submissions
-    .filter(
-      ({ key, via, resubmitted }) =>
-        via === "execute" && (settled.get(key) ?? 0) < (resubmitted ? 2 : 1),
-    )
-    .map(({ label }) => label);
-}
-
-/** The executes, and resubmissions, that have not returned. */
-function unreturned(run: Run): string[] {
-  return run.submissions
-    .filter(
-      ({ via, resubmitted, results }) =>
-        via === "execute" && results.length < (resubmitted ? 2 : 1),
-    )
-    .map(({ label }) => `${label} never returned`);
 }
 
 BunRuntime.runMain(

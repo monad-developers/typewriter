@@ -14,7 +14,7 @@ import {
   Semaphore,
   Stream,
 } from "effect";
-import { type Address, Hash, Hex } from "ox";
+import { AbiFunction, type Address, Hash, Hex } from "ox";
 import {
   createStorageView,
   type StorageLayout,
@@ -30,9 +30,7 @@ import {
   decodeEventLog,
   formatEther,
   formatTransactionReceipt,
-  getAbiItem,
   type TransactionReceipt,
-  toEventSelector,
 } from "viem";
 import {
   type DeployedTypewriterApp,
@@ -44,17 +42,27 @@ import {
   type TypewriterManifest,
 } from "./config";
 import { Database, type Db } from "./db";
-import { deploymentLockKey, dropSchema, migrate } from "./db-migrate";
+import { deploymentLockKey, dropSchema } from "./db-migrate";
 import {
+  type AcceptedAtRow,
   accountStorage,
+  type Checkpoint,
   clearMutationInclusion,
   deleteExecutionsFrom,
   includeBlockMutations,
   insertKeccakPreimages,
   insertMutations,
+  insertSettlements,
   insertStorageSlots,
+  moveCheckpoint,
+  restoreAcceptedAt,
+  type SettlementRow,
+  selectAcceptedAt,
+  selectCheckpoint,
   selectKeccakPreimages,
+  selectSettlements,
   selectStorageSlots,
+  upsertEnqueuedSlots,
 } from "./db-query";
 import type { TypewriterMutationSchema } from "./db-schema";
 import {
@@ -63,7 +71,7 @@ import {
   type DbError,
   type DbStatement,
 } from "./db-transport";
-import { creationCodeHash, resolveDeployment } from "./deploy";
+import { resolveDeployment } from "./deploy";
 import {
   EMPTY_BATCH,
   encodeBatchArg,
@@ -74,14 +82,16 @@ import {
 import { accessList, gasLimit, groupByGas, settlementGas } from "./gas";
 import { durationMs, startTimer } from "./logger";
 import { executeInputSchema, mutationNameGuard } from "./mutation-schema";
+import {
+  decodeSettlement,
+  FORCE_EXECUTED,
+  FORCE_INCLUSION_QUEUED,
+  readChainLogs,
+  SETTLED,
+} from "./recovery";
 import { makeRelayerLedger, maxSettlementCost } from "./relayer-balance";
 import { Rpc, type RpcError } from "./rpc";
-import {
-  requestBlock,
-  requestExecutionHash,
-  requestExecutionIndex,
-  requestNonce,
-} from "./rpc-request";
+import { requestBlock, requestNonce } from "./rpc-request";
 import {
   findSchedulerCredential,
   readSchedulerCredentials,
@@ -105,6 +115,7 @@ import {
   EnqueueRevertedError,
   type ExecuteError,
   type ExecuteMutationError,
+  ForceExecuteMismatchError,
   InvalidMutationError,
   MutationExpiresTooSoonError,
   MutationHaltedError,
@@ -112,14 +123,12 @@ import {
   MutationTooLargeError,
   type ProgramError,
   ProgramStoppedError,
+  RecoveryError,
   RelayerBalanceError,
-  ResyncMismatchError,
+  RestartRequiredError,
   type Revert,
   revertMessage,
   SchedulerCredentialError,
-  SettlementAfterRevertError,
-  SettlementRevertedError,
-  SettlementStuckError,
   SignTransactionError,
   TypewriterStoppedError,
   UnknownMutationError,
@@ -193,11 +202,18 @@ export type TypewriterEffect<
   program: Effect.Effect<never, ProgramError>;
 };
 
-// TODO(kyle) choose a timeout. It bounds how long startup waits for another
-// process to release the deployment.
-const DEPLOYMENT_LOCK_TIMEOUT_MS = 10_000;
-
 const WATCH_BUFFER_SIZE = 16;
+
+/** How many times startup reads a new start block after a reorg replaced one. */
+const STARTUP_READ_RETRIES = 10;
+
+const RPC_ERRORS = new Set([
+  "RpcNetworkError",
+  "RpcHttpError",
+  "RpcResponseError",
+  "RpcTimeoutError",
+  "BlockNotFoundError",
+]);
 
 const SLOT_CACHE_MAX_ENTRIES = 200_000;
 
@@ -209,9 +225,6 @@ const REBROADCAST_BLOCKS = 3n;
  * check it against its settlements' fees.
  */
 const BALANCE_CHECK_INTERVAL_MS = 60_000;
-
-/** How many blocks a settlement can go without landing after it is first sent. */
-const STUCK_BLOCKS = 300n;
 
 type RuntimeExecuteInput = {
   mutation: { name: string; params: unknown } & ExecuteInput<
@@ -294,12 +307,6 @@ function updateMutationToUnincluded(
   return unincluded as unknown as AcceptedMutation;
 }
 
-/** `mutation` as it was before it executed, to execute it again. */
-function toUnexecuted(mutation: AcceptedMutation): ReceivedMutation {
-  const { name, params, authorization, config } = mutation;
-  return { name, params, authorization, config, status: "received" };
-}
-
 function mutationToEvent(mutation: RuntimeMutation): MutationEvent {
   const { config: _config, ...event } = mutation;
   return event as MutationEvent;
@@ -379,6 +386,47 @@ function decodeForceInclusionQueued(log: LocalLog): ForceInclusionQueued {
   }).args;
 }
 
+const FORCE_EXECUTE_FUNCTION = AbiFunction.fromAbi(
+  TYPEWRITER_ABI,
+  "forceExecute",
+);
+
+/** The queue index that a `ForceExecuted` log executed. */
+function decodeForceExecuted(log: LocalLog): bigint {
+  return decodeEventLog({
+    abi: TYPEWRITER_ABI,
+    eventName: "ForceExecuted",
+    topics: log.topics,
+    data: log.data,
+    strict: true,
+  }).args.index;
+}
+
+/**
+ * Where the force-inclusion queue's length is, and where each entry's
+ * `enqueuedTimestamp` is, which `forceExecute` and `execute` zero.
+ */
+function queueLocations(layout: StorageLayout) {
+  const queue = layout.storage.find(({ label }) => label === "queue")!;
+  const entry = layout.types[layout.types[queue.type]!.base!]!;
+  const timestamp = entry.members!.find(
+    ({ label }) => label === "enqueuedTimestamp",
+  )!;
+  const lengthSlot = BigInt(queue.slot);
+  const first = Hex.toBigInt(
+    Hash.keccak256(Hex.padLeft(Hex.fromNumber(lengthSlot), 32)),
+  );
+  const words = BigInt(entry.numberOfBytes) / 32n;
+  const toSlot = (slot: bigint) => Hex.padLeft(Hex.fromNumber(slot), 32);
+  return {
+    length: toSlot(lengthSlot),
+    timestamp: (index: bigint) => ({
+      slot: toSlot(first + index * words + BigInt(timestamp.slot)),
+      shift: BigInt(timestamp.offset * 8),
+    }),
+  };
+}
+
 /**
  * Logs the relayer's balance at block `number`, with what its settlements
  * spent since the last log, and how many settlements of the recent average
@@ -433,6 +481,8 @@ function createRuntimeState(
   code: Hex.Hex,
   /** Reads slots of the app at the start block. */
   readSlots: (slots: Hex.Hex[]) => Effect.Effect<Hex.Hex[], RpcError>,
+  /** The storage loads as of the executions before this index. */
+  executionIndex: bigint,
 ): Effect.Effect<
   {
     evm: EVM;
@@ -448,10 +498,12 @@ function createRuntimeState(
   return Effect.gen(function* () {
     const [preimageRows, storageRows] = yield* db.run([
       selectKeccakPreimages(app.typewriterSchema),
-      selectStorageSlots(app.typewriterSchema),
+      selectStorageSlots(app.typewriterSchema, executionIndex),
     ]);
     const preimages = new Set(preimageRows.map((row) => row.preimage));
-    const initialAccountStorage = accountStorage(storageRows);
+    const initialAccountStorage = accountStorage(
+      storageRows as { slot: Hex.Hex; value: Hex.Hex }[],
+    );
     yield* seedScheduler(
       app.storageLayout,
       initialAccountStorage,
@@ -548,7 +600,7 @@ export function createTypewriterEffect<
     // -------------------------------------------------------------------------
     // Startup
 
-    const db = yield* Database;
+    const database = yield* Database;
     const rpc = yield* Rpc;
     const scope = yield* Scope.Scope;
 
@@ -573,9 +625,11 @@ export function createTypewriterEffect<
       }
     }
 
-    const lockLost = yield* db.lock(
+    // A process waits here for as long as another holds the deployment, as a
+    // new process in a rolling deploy does. Every query from here on runs on
+    // the session that holds the lock, so nothing commits once it is lost.
+    const { db, lost: lockLost } = yield* database.lock(
       deploymentLockKey(config.deployment),
-      DEPLOYMENT_LOCK_TIMEOUT_MS,
     );
     if (config.dev) {
       // The schema lasts as long as this process's chain. The finalizer runs
@@ -591,26 +645,71 @@ export function createTypewriterEffect<
 
     const deployment = yield* resolveDeployment(config, db, simulationAddress);
     const app = deployedApp(config, deployment.address);
-
-    // The runtime starts from this block, and watches the blocks after it.
-    // Read it by hash, so each read sees the same block on any provider. It
-    // is at or after the deployment, even on a provider that lags.
-    const startBlock = yield* requestBlock("latest").pipe(
-      Effect.repeat({
-        until: (block) =>
-          deployment.deployedIn === undefined ||
-          block.number >= deployment.deployedIn,
-        schedule: Schedule.spaced(Duration.millis(app.blockPollingIntervalMs)),
-      }),
+    const executionHashSlot = Hex.padLeft(
+      Hex.fromNumber(
+        BigInt(
+          app.storageLayout.storage.find(
+            ({ label }) => label === "executionHash",
+          )!.slot,
+        ),
+      ),
+      32,
     );
-    const [code, startExecutionIndex, startNonce, startBalance] =
-      yield* Effect.all(
+
+    const [checkpoint] = (yield* db.run(
+      selectCheckpoint(app.typewriterSchema),
+    )) as Checkpoint[];
+    if (checkpoint === undefined) {
+      return yield* new RecoveryError({
+        reason: "the schema has no checkpoint",
+      });
+    }
+
+    // The calldata of every settlement accepted since the checkpoint, which
+    // recovery reconciles with the chain.
+    const stored = (yield* db.run(
+      selectSettlements(app.typewriterSchema),
+    )) as SettlementRow[];
+    // When the rows recovery inserts again were first accepted.
+    const acceptedAt = (
+      (yield* db.run(
+        selectAcceptedAt(app.mutationSchema, checkpoint.execution_index),
+      )) as AcceptedAtRow[][]
+    ).flat();
+
+    // The runtime runs from this block. Each read is by its hash, so it sees
+    // the same block on any provider. A reorg can replace it before the reads
+    // are done, and then they all start again from the new latest block. It
+    // is at or after the deployment, even on a provider that lags.
+    const {
+      startBlock,
+      startNonce,
+      startBalance,
+      runtimeState: {
+        evm,
+        accounts,
+        state,
+        scheduler,
+        preimages,
+        invalidateStorageCache,
+      },
+    } = yield* Effect.gen(function* () {
+      const startBlock = yield* requestBlock("latest").pipe(
+        Effect.repeat({
+          until: (block) =>
+            deployment.deployedIn === undefined ||
+            block.number >= deployment.deployedIn,
+          schedule: Schedule.spaced(
+            Duration.millis(app.blockPollingIntervalMs),
+          ),
+        }),
+      );
+      const [code, startNonce, startBalance] = yield* Effect.all(
         [
           rpc.request({
             method: "eth_getCode",
             params: [app.address, { blockHash: startBlock.hash }],
           }),
-          requestExecutionIndex(app.address, startBlock.hash),
           // At the start block, as the balance is, so the ledger sees the
           // fees of every transaction the relayer sends after it.
           requestNonce(app.relayer.address, startBlock.hash),
@@ -623,44 +722,40 @@ export function createTypewriterEffect<
         ],
         { concurrency: "unbounded" },
       );
+      const runtimeState = yield* createRuntimeState(
+        app,
+        db,
+        code,
+        (slots) =>
+          Effect.forEach(
+            slots,
+            (slot) =>
+              rpc.request({
+                method: "eth_getStorageAt",
+                params: [app.address, slot, { blockHash: startBlock.hash }],
+              }),
+            { concurrency: "unbounded" },
+          ),
+        checkpoint.execution_index,
+      );
+      return { startBlock, code, startNonce, startBalance, runtimeState };
+    }).pipe(
+      Effect.tapError((error) =>
+        Effect.logWarning("Failed to read the start block", error),
+      ),
+      Effect.retry({
+        while: (error) => RPC_ERRORS.has(error._tag),
+        times: STARTUP_READ_RETRIES,
+        schedule: Schedule.spaced(Duration.millis(app.blockPollingIntervalMs)),
+      }),
+    );
+
     yield* logRelayerBalance(app.relayer.address, startBalance, startBlock);
     yield* checkRelayerBalance(
       app.relayer.address,
       startBalance,
       startBlock.number,
       startBlock.baseFeePerGas ?? 0n,
-    );
-    yield* migrate(
-      db,
-      app.deployment,
-      app.typewriterSchema,
-      app.mutationSchema,
-      {
-        chainId: app.chainId,
-        address: app.address,
-        codeHash: Hash.keccak256(code),
-        creationCodeHash: creationCodeHash(app.bytecode),
-      },
-      startExecutionIndex,
-    );
-
-    const {
-      evm,
-      accounts,
-      state,
-      scheduler,
-      preimages,
-      invalidateStorageCache,
-    } = yield* createRuntimeState(app, db, code, (slots) =>
-      Effect.forEach(
-        slots,
-        (slot) =>
-          rpc.request({
-            method: "eth_getStorageAt",
-            params: [app.address, slot, { blockHash: startBlock.hash }],
-          }),
-        { concurrency: "unbounded" },
-      ),
     );
 
     // Every settlement is authorized by the scheduler's credential. revm runs
@@ -721,6 +816,25 @@ export function createTypewriterEffect<
     });
     let relayerCheckedAt = yield* Clock.currentTimeMillis;
 
+    // A settlement this database stored can still land until a block past it
+    // is final, so recovery replays up to one, unless none is stored. A
+    // provider that lags can't take the checkpoint back.
+    const reconciled = yield* requestBlock("finalized").pipe(
+      Effect.repeat({
+        until: (block) =>
+          block.number >= checkpoint.block_number &&
+          (stored.length === 0 || block.number >= startBlock.number),
+        schedule: Schedule.spaced(Duration.millis(app.blockPollingIntervalMs)),
+      }),
+    );
+    // The checkpoint is final, so it's still on the chain, unless the
+    // database belongs to another one.
+    const checkpointBlock = yield* requestBlock(checkpoint.block_number);
+    if (checkpointBlock.hash !== checkpoint.block_hash) {
+      return yield* new RecoveryError({
+        reason: `the checkpoint is block ${checkpoint.block_number} ${checkpoint.block_hash}, but the chain has ${checkpointBlock.hash}`,
+      });
+    }
     // -------------------------------------------------------------------------
     // State
 
@@ -729,29 +843,25 @@ export function createTypewriterEffect<
       number: startBlock.number,
       timestamp: startBlock.timestamp,
     };
-    /** The newest block the watch has added, which rebroadcasts count from. */
-    let watched = startBlock.number;
-    let nextExecutionIndex = startExecutionIndex;
+    let nextExecutionIndex = checkpoint.execution_index;
     let nextNonce = startNonce;
-    let nextBatchId = 0;
+    let nextBatchId = Math.max(
+      checkpoint.next_batch_id,
+      ...stored.map(({ batch_id }) => (batch_id ?? -1) + 1),
+    );
     /** Every settlement not yet final, in nonce order. */
     let settlements: RuntimeSettlement[] = [];
-    /** Blocks with enqueues, which the evm replays once they are final. */
-    let unfinalizedEnqueues: LocalBlock[] = [];
-    /** Enqueues that failed in the evm, to force-execute again after a resync. */
-    const discardedQueueIndexes: bigint[] = [];
+    /**
+     * Blocks with enqueues or force-executions, which the evm replays once
+     * they are final.
+     */
+    let unfinalizedLogBlocks: LocalBlock[] = [];
     /** Receipts of sent settlements, requested as soon as the watch fetches their block. */
     const prefetchedReceipts = new Map<
       string,
       { number: bigint; receipt: Fiber.Fiber<TransactionReceipt | undefined> }
     >();
 
-    /**
-     * From an onchain revert until the settlements from it on are final and
-     * execute again. Nothing is accepted meanwhile.
-     */
-    const resyncing = () =>
-      settlements.some(({ status }) => status === "reverted");
     /** Guards the evm. Whoever executes a group holds it for the whole group. */
     const withEvm = Semaphore.withPermits(yield* Semaphore.make(1), 1);
 
@@ -775,17 +885,6 @@ export function createTypewriterEffect<
         (name, position) => [name, position],
       ),
     );
-    const executionHashSlot = Hex.padLeft(
-      Hex.fromNumber(
-        BigInt(
-          app.storageLayout.storage.find(
-            ({ label }) => label === "executionHash",
-          )!.slot,
-        ),
-      ),
-      32,
-    );
-
     // -------------------------------------------------------------------------
     // Events and persistence
 
@@ -889,6 +988,37 @@ export function createTypewriterEffect<
     const emits = yield* Queue.unbounded<Effect.Effect<void>[]>();
     yield* Scope.addFinalizer(scope, Queue.shutdown(emits));
 
+    /**
+     * Queues `statements` to commit, and then runs `after`, in the order the
+     * commits were queued, without waiting for it here.
+     */
+    const commit = (
+      statements: DbStatement<unknown>[],
+      after: Effect.Effect<void>[],
+    ) =>
+      Deferred.await(write(statements)).pipe(
+        Effect.andThen(Queue.offer(emits, after)),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+
+    /** Broadcasts a settlement for the first time, once its row has committed. */
+    const send = (settlement: SentSettlement) =>
+      Effect.suspend(() => {
+        settlement.committed = true;
+        return Effect.logDebug("Sending settlement transaction").pipe(
+          Effect.annotateLogs({
+            nonce: settlement.nonce,
+            transaction_hash: settlement.hash,
+            gas_limit: settlement.gasLimit,
+            mutation_count: settlement.batch?.mutations.length ?? 0,
+            enqueue_count: settlement.queueIndexes.length,
+          }),
+          Effect.andThen(broadcast(settlement)),
+          Effect.asVoid,
+        );
+      });
+
     const emitterProgram = Effect.forever(
       Effect.gen(function* () {
         for (const event of yield* Queue.take(emits)) yield* event;
@@ -920,7 +1050,9 @@ export function createTypewriterEffect<
 
     // Sends to every provider, and is sent again until it lands, so a
     // provider that fails or answers wrongly only delays it.
-    const broadcast = (settlement: SentSettlement) =>
+    const broadcast = (
+      settlement: Pick<SentSettlement, "raw" | "hash" | "nonce">,
+    ) =>
       rpc
         .requestAll({
           method: "eth_sendRawTransaction",
@@ -945,7 +1077,7 @@ export function createTypewriterEffect<
      */
     const sign = (settlement: SettlementBase) =>
       Effect.tryPromise({
-        try: async () => {
+        try: async (): Promise<{ raw: Hex.Hex; calldata: Hex.Hex }> => {
           const signature = schedulerRelays
             ? "0x"
             : await app.scheduler.signTypedData({
@@ -963,20 +1095,22 @@ export function createTypewriterEffect<
                   relayer: app.relayer.address,
                 },
               });
-          return (await app.relayer.signTransaction({
+          const calldata = settlementCalldata(settlement, {
+            credentialID: schedulerCredentialID,
+            signature,
+          });
+          const raw = (await app.relayer.signTransaction({
             type: "eip1559",
             chainId: app.chainId,
             nonce: settlement.nonce,
             to: app.address,
-            data: settlementCalldata(settlement, {
-              credentialID: schedulerCredentialID,
-              signature,
-            }),
+            data: calldata,
             gas: BigInt(settlement.gasLimit),
             accessList: settlement.accessList,
             maxFeePerGas: MAX_FEE_PER_GAS,
             maxPriorityFeePerGas: MAX_PRIORITY_FEE_PER_GAS,
           })) as Hex.Hex;
+          return { raw, calldata };
         },
         catch: (cause) => new SignTransactionError({ cause }),
       });
@@ -1046,6 +1180,13 @@ export function createTypewriterEffect<
       mutation: ReceivedMutation,
       newPreimages: Hex.Hex[],
       block: { number: bigint; timestamp: bigint },
+      /**
+       * `accepted`: a mutation accepted before, executing again, which can't
+       * be rejected for its expiration margin: an earlier settlement of it
+       * could still land within it. `onchain`: one that executed onchain,
+       * which only has to execute again.
+       */
+      again?: "accepted" | "onchain",
     ) =>
       Effect.gen(function* () {
         const { timestamp } = block;
@@ -1056,7 +1197,12 @@ export function createTypewriterEffect<
           timestamp,
           schedulerCredentialID,
         );
-        yield* checkExpiration(mutation, Number(timestamp) + EXPIRATION_MARGIN);
+        if (again === undefined) {
+          yield* checkExpiration(
+            mutation,
+            Number(timestamp) + EXPIRATION_MARGIN,
+          );
+        }
         const executeResult = yield* evm.execute({
           from: app.scheduler.address,
           to: app.address,
@@ -1073,7 +1219,10 @@ export function createTypewriterEffect<
             reason: executeResult.reason,
           });
         }
-        if (executeResult.gas_used > settlementGas(app.hardfork)) {
+        if (
+          again !== "onchain" &&
+          executeResult.gas_used > settlementGas(app.hardfork)
+        ) {
           yield* evm.revertJournals({
             journal_ids: [executeResult.journal_id],
           });
@@ -1149,10 +1298,11 @@ export function createTypewriterEffect<
 
     /**
      * Executes a group: its mutations, then its enqueues. What executes is
-     * split into settlements, each signed with the next nonce and broadcast.
-     * Its rows are queued to commit, and once they do each `reply` resolves
-     * and its events are emitted.
-     * `batch` is the group's batch when it executes again after a resync.
+     * split into settlements, each signed with the next nonce. Returns the
+     * group's rows, settlements included, and what runs once they commit:
+     * each settlement's broadcast, each `reply`, and the events. A settlement
+     * is sent only once its row has committed, so a process that starts
+     * after a crash knows every settlement that can land.
      */
     const executeGroup = (
       received: {
@@ -1160,7 +1310,8 @@ export function createTypewriterEffect<
         reply?: Deferred.Deferred<AcceptedMutation, ExecuteMutationError>;
       }[],
       queueIndexes: bigint[],
-      batch?: RuntimeBatch,
+      /** Mutations accepted before, executing again after a restart. */
+      again?: "accepted",
     ) =>
       Effect.gen(function* () {
         const block = latest;
@@ -1168,25 +1319,34 @@ export function createTypewriterEffect<
         const newPreimages: Hex.Hex[] = [];
         const accepted: (Execution & { mutation: AcceptedMutation })[] = [];
         const outcomes: (AcceptedMutation | RejectedMutation)[] = [];
-        const replies: {
-          reply: Deferred.Deferred<AcceptedMutation, ExecuteMutationError>;
-          mutation: AcceptedMutation;
-        }[] = [];
+        // Each call is answered once the group commits, rejected or not, with
+        // its event, so a crash before then leaves the call unanswered.
+        const replies: Effect.Effect<void>[] = [];
         for (const { mutation, reply } of received) {
           const result = yield* Effect.result(
-            executeMutation(mutation, newPreimages, block),
+            executeMutation(mutation, newPreimages, block, again),
           );
           if (Result.isFailure(result)) {
             if (result.failure._tag === "SchedulerCredentialError") {
               return yield* result.failure;
             }
             outcomes.push(updateMutationToRejected(mutation, result.failure));
-            if (reply) yield* Deferred.fail(reply, result.failure);
+            if (reply) {
+              replies.push(
+                Deferred.fail(reply, result.failure).pipe(Effect.asVoid),
+              );
+            }
             continue;
           }
           accepted.push(result.success);
           outcomes.push(result.success.mutation);
-          if (reply) replies.push({ reply, mutation: result.success.mutation });
+          if (reply) {
+            replies.push(
+              Deferred.succeed(reply, result.success.mutation).pipe(
+                Effect.asVoid,
+              ),
+            );
+          }
         }
         const forced: (Execution & { queueIndex: bigint })[] = [];
         for (const queueIndex of queueIndexes) {
@@ -1195,12 +1355,18 @@ export function createTypewriterEffect<
             newPreimages,
             block,
           );
-          if (execution === undefined) discardedQueueIndexes.push(queueIndex);
-          else forced.push(execution);
+          if (execution !== undefined) forced.push(execution);
         }
         const toExecutionHash = yield* readExecutionHash;
 
-        const events = outcomes.map(emitMutation);
+        // Rejections commit nothing, so they can be delivered before the
+        // group commits.
+        const rejections = outcomes
+          .filter(({ status }) => status === "rejected")
+          .map(emitMutation);
+        const events = outcomes
+          .filter(({ status }) => status !== "rejected")
+          .map(emitMutation);
         const executions = [...accepted, ...forced];
         const executionGroups = groupByGas(
           app.hardfork,
@@ -1212,10 +1378,7 @@ export function createTypewriterEffect<
             "queueIndex" in execution ? [] : [execution.mutation],
           );
           let groupBatch: RuntimeBatch | undefined;
-          if (mutations.length > 0 && batch !== undefined) {
-            groupBatch = Object.assign(batch, { mutations });
-            batch = undefined;
-          } else if (mutations.length > 0) {
+          if (mutations.length > 0) {
             groupBatch = { status: "accepted", id: nextBatchId++, mutations };
             events.push(emitBatch(groupBatch));
           }
@@ -1237,53 +1400,47 @@ export function createTypewriterEffect<
             accessList: accessList(app.hardfork, group),
           };
         });
-        const committed = write([
-          ...insertMutations(
-            app.mutationSchema,
-            accepted.map(({ mutation }) => mutation),
-          ),
-          ...insertStorageSlots(app.typewriterSchema, executions),
-          ...insertKeccakPreimages(app.typewriterSchema, newPreimages),
-        ]);
-        // Reply and emit once the rows commit, without holding up the next group.
-        // Completing a Deferred resumes its waiters synchronously, so this
-        // queues before the writer resolves the next write. The replies are
-        // queued too, so nothing here can run past the op budget and yield.
-        yield* Deferred.await(committed).pipe(
-          Effect.andThen(
-            Queue.offer(emits, [
-              ...replies.map(({ reply, mutation }) =>
-                Deferred.succeed(reply, mutation).pipe(Effect.asVoid),
-              ),
-              ...events,
-            ]),
-          ),
-          Effect.forkIn(scope),
-        );
-
         // Signed under the evm lock, so in nonce order.
+        const sent: { settlement: SentSettlement; calldata: Hex.Hex }[] = [];
         for (const group of groups) {
-          const raw = yield* sign(group);
+          const { raw, calldata } = yield* sign(group);
           const settlement: SentSettlement = {
             ...group,
             status: "sent",
             raw,
             hash: Hash.keccak256(raw),
-            sentAt: watched,
-            firstSentAt: watched,
+            committed: false,
+            sentAt: latest.number,
           };
           settlements.push(settlement);
-          yield* Effect.logDebug("Sending settlement transaction").pipe(
-            Effect.annotateLogs({
-              nonce: settlement.nonce,
-              transaction_hash: settlement.hash,
-              gas_limit: settlement.gasLimit,
-              mutation_count: settlement.batch?.mutations.length ?? 0,
-              enqueue_count: settlement.queueIndexes.length,
-            }),
-          );
-          yield* broadcast(settlement);
+          sent.push({ settlement, calldata });
         }
+        return {
+          statements: [
+            ...insertMutations(
+              app.mutationSchema,
+              accepted.map(({ mutation }) => mutation),
+            ),
+            ...insertStorageSlots(app.typewriterSchema, executions),
+            ...insertKeccakPreimages(app.typewriterSchema, newPreimages),
+            ...insertSettlements(
+              app.typewriterSchema,
+              sent.map(({ settlement, calldata }) => ({
+                from_execution_index: settlement.fromExecutionIndex,
+                batch_id: settlement.batch?.id ?? null,
+                calldata,
+              })),
+            ),
+          ],
+          // Events before replies: a process that stops between them loses
+          // the reply, so the call is made again, rather than the event.
+          rejections,
+          after: [
+            ...sent.map(({ settlement }) => send(settlement)),
+            ...events,
+            ...replies,
+          ],
+        };
       });
 
     // -------------------------------------------------------------------------
@@ -1306,16 +1463,13 @@ export function createTypewriterEffect<
           (batchOrderByName.get(b.mutation.name) ?? batchOrderByName.size),
       );
       queueIndexes.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      // Mutations wait out a resync rather than execute on state it rewinds.
-      while (
-        !(yield* withEvm(
-          resyncing()
-            ? Effect.succeed(false)
-            : executeGroup(received, queueIndexes).pipe(Effect.as(true)),
-        ))
-      ) {
-        yield* Effect.sleep(Duration.millis(app.blockPollingIntervalMs));
-      }
+      yield* withEvm(
+        executeGroup(received, queueIndexes).pipe(
+          Effect.flatMap(({ statements, rejections, after }) =>
+            commit(statements, [...rejections, ...after]),
+          ),
+        ),
+      );
     });
 
     const acceptProgram =
@@ -1329,6 +1483,80 @@ export function createTypewriterEffect<
             ),
           )
         : Effect.forever(accept);
+
+    // -------------------------------------------------------------------------
+    // Replays of what landed onchain without the runtime, once final
+
+    /** Replays an enqueue in revm, which writes its queue entry. */
+    const replayEnqueue = (
+      block: { number: bigint; timestamp: bigint },
+      log: LocalLog,
+    ) =>
+      Effect.gen(function* () {
+        const enqueued = decodeForceInclusionQueued(log);
+        const executeResult = yield* evm.execute({
+          from: "0x0000000000000000000000000000000000000000",
+          to: app.address,
+          data: encodeEnqueueCalldata(enqueued),
+          // An enqueue records its block's timestamp.
+          block: toBlockParams(block),
+        });
+        if (executeResult.status === "revert") {
+          return yield* new EnqueueRevertedError(
+            decodeRevert(app.abi, executeResult.data),
+          );
+        }
+        if (executeResult.status === "halt") {
+          return yield* new EnqueueHaltedError({
+            reason: executeResult.reason,
+          });
+        }
+        yield* evm.pruneJournals({ journal_ids: [executeResult.journal_id] });
+        invalidateStorageCache(
+          executeResult.slot_writes.map((write) => write.slot),
+        );
+        return {
+          statements: upsertEnqueuedSlots(
+            app.typewriterSchema,
+            executeResult.slot_writes,
+          ),
+          queueIndex: enqueued.index,
+        };
+      });
+
+    /** Replays someone else's `forceExecute` in revm, at its block. */
+    const replayForceExecution = (
+      block: { number: bigint; timestamp: bigint },
+      queueIndex: bigint,
+      newPreimages: Hex.Hex[],
+    ) =>
+      Effect.gen(function* () {
+        const executeResult = yield* evm.execute({
+          from: "0x0000000000000000000000000000000000000000",
+          to: app.address,
+          data: AbiFunction.encodeData(FORCE_EXECUTE_FUNCTION, [queueIndex]),
+          block: toBlockParams(block),
+        });
+        if (executeResult.status !== "success") {
+          return yield* new ForceExecuteMismatchError({
+            queueIndex,
+            blockNumber: block.number,
+          });
+        }
+        yield* evm.pruneJournals({ journal_ids: [executeResult.journal_id] });
+        recordExecution(executeResult, newPreimages);
+        yield* Effect.logWarning(
+          "Replayed a force-execution sent by another account",
+        ).pipe(
+          Effect.annotateLogs({
+            queue_index: queueIndex,
+            block_number: block.number,
+          }),
+        );
+        return insertStorageSlots(app.typewriterSchema, [
+          { mutation: { executionIndex: nextExecutionIndex++ }, executeResult },
+        ]);
+      });
 
     // -------------------------------------------------------------------------
     // The watch worker: indexes the chain and handles each block in order.
@@ -1388,7 +1616,11 @@ export function createTypewriterEffect<
      * it against what the runtime's settlements left: a higher balance is a
      * top-up, a lower one a spend by another sender.
      */
-    const checkRelayer = (finalized: { number: bigint; hash: Hex.Hex }) =>
+    const checkRelayer = (finalized: {
+      number: bigint;
+      hash: Hex.Hex;
+      timestamp: bigint;
+    }) =>
       Effect.gen(function* () {
         const [balance, latestBlock] = yield* untilSuccess(
           Effect.all(
@@ -1404,17 +1636,15 @@ export function createTypewriterEffect<
             { concurrency: "unbounded" },
           ),
         );
-        const { expected, spent, difference } = relayerLedger.reconcile(
+        const { spent, difference } = relayerLedger.reconcile(
           balance,
           finalized.number,
         );
+        // A transaction this process didn't send, as an earlier process's
+        // that landed late, took a nonce too: a new process reads both again.
         if (difference < 0n) {
-          return yield* new RelayerBalanceError({
-            reason: "spentElsewhere",
-            relayer: app.relayer.address,
-            blockNumber: finalized.number,
-            balance,
-            required: expected,
+          return yield* new RestartRequiredError({
+            reason: `relayer ${app.relayer.address} has ${formatEther(-difference)} MON less at block ${finalized.number} than this process's settlements left it`,
           });
         }
         if (difference > 0n) {
@@ -1440,14 +1670,13 @@ export function createTypewriterEffect<
       });
 
     const watchProgram = watchChain({
-      fromBlock: startBlock,
+      // From the block recovery replayed to.
+      fromBlock: { number: reconciled.number, hash: reconciled.hash },
       pollIntervalMs: app.blockPollingIntervalMs,
       bufferSize: WATCH_BUFFER_SIZE,
       logFilter: {
         address: app.address,
-        selector: toEventSelector(
-          getAbiItem({ abi: TYPEWRITER_ABI, name: "ForceInclusionQueued" }),
-        ),
+        selectors: [FORCE_INCLUSION_QUEUED, FORCE_EXECUTED, SETTLED],
       },
     }).pipe(
       Stream.runForEach((message) =>
@@ -1473,8 +1702,20 @@ export function createTypewriterEffect<
 
             case "Added": {
               const { block } = message;
-              watched = block.number;
-              if (block.logs.length > 0) unfinalizedEnqueues.push(block);
+              // A settlement this process didn't send: an earlier process's
+              // that landed late, or another's. A new process replays it.
+              for (const log of block.logs) {
+                if (
+                  log.topics[0] === SETTLED &&
+                  !settlements.some(({ hash }) => hash === log.transactionHash)
+                ) {
+                  return yield* new RestartRequiredError({
+                    reason: `transaction ${log.transactionHash} settled in block ${block.number}, which this process didn't send`,
+                  });
+                }
+              }
+
+              if (block.logs.length > 0) unfinalizedLogBlocks.push(block);
 
               // Record where our settlements landed, in order.
               const landed = sentIn(block);
@@ -1515,25 +1756,11 @@ export function createTypewriterEffect<
                       fee_mon: formatEther(fee),
                     }),
                   );
+                  // Every settlement after it starts from its result, so none
+                  // can land: a new process drops their mutations.
                   if (receipt.status === "reverted") {
-                    if (!resyncing()) {
-                      yield* Effect.logWarning(
-                        "Settlement transaction reverted onchain",
-                      ).pipe(
-                        Effect.annotateLogs({
-                          transaction_hash: receipt.transactionHash,
-                        }),
-                      );
-                    }
-                    updateStatus<SentSettlement, LandedSettlement>(settlement, {
-                      status: "reverted",
-                      block: runtimeBlock,
-                    });
-                    continue;
-                  }
-                  if (resyncing()) {
-                    return yield* new SettlementAfterRevertError({
-                      transactionHash: receipt.transactionHash,
+                    return yield* new RestartRequiredError({
+                      reason: `settlement ${receipt.transactionHash} reverted in block ${block.number}`,
                     });
                   }
                   updateStatus<SentSettlement, LandedSettlement>(settlement, {
@@ -1574,30 +1801,13 @@ export function createTypewriterEffect<
               for (const settlement of settlements) {
                 if (
                   settlement.status !== "sent" ||
+                  !settlement.committed ||
                   block.number < settlement.sentAt + REBROADCAST_BLOCKS
                 ) {
                   continue;
                 }
                 settlement.sentAt = block.number;
-                if (block.number - settlement.firstSentAt <= STUCK_BLOCKS) {
-                  yield* broadcast(settlement);
-                  continue;
-                }
-                // The watch can be behind the chain, where it already landed.
-                const receipt = yield* untilSuccess(
-                  rpc.request({
-                    method: "eth_getTransactionReceipt",
-                    params: [settlement.hash],
-                  }),
-                );
-                if (receipt === null) {
-                  return yield* new SettlementStuckError({
-                    nonce: settlement.nonce,
-                    transactionHash: settlement.hash,
-                    blocks: STUCK_BLOCKS,
-                  });
-                }
-                settlement.firstSentAt = block.number;
+                yield* broadcast(settlement);
               }
               return;
             }
@@ -1608,13 +1818,12 @@ export function createTypewriterEffect<
             case "Removed": {
               const { block } = message;
               relayerLedger.removed(block.hash);
-              unfinalizedEnqueues = unfinalizedEnqueues.filter(
+              unfinalizedLogBlocks = unfinalizedLogBlocks.filter(
                 ({ hash }) => hash !== block.hash,
               );
               const removed = settlements.filter(
                 (settlement): settlement is LandedSettlement =>
-                  (settlement.status === "included" ||
-                    settlement.status === "reverted") &&
+                  settlement.status === "included" &&
                   settlement.block.hash === block.hash,
               );
               yield* Effect.logInfo("Removed reorged block").pipe(
@@ -1626,9 +1835,6 @@ export function createTypewriterEffect<
               );
               if (removed.length === 0) return;
               const runtimeBlock = removed[0]!.block;
-              const included = removed.some(
-                ({ status }) => status === "included",
-              );
               for (const settlement of removed) {
                 delete (settlement as Partial<LandedSettlement>).block;
                 const sent = updateStatus<LandedSettlement, SentSettlement>(
@@ -1636,9 +1842,7 @@ export function createTypewriterEffect<
                   { status: "sent" },
                 );
                 sent.sentAt = 0n;
-                sent.firstSentAt = watched;
               }
-              if (!included) return;
               const mutations = runtimeBlock.batches.flatMap((batch) => {
                 batch.status = "accepted";
                 return batch.mutations.map((mutation) =>
@@ -1670,55 +1874,15 @@ export function createTypewriterEffect<
                 relayerCheckedAt = now;
                 yield* checkRelayer(finalized);
               }
-              // Requested before taking the evm, which the accept worker waits on.
-              const onchain = resyncing()
-                ? yield* untilSuccess(
-                    requestExecutionHash(app.address, finalized.hash).pipe(
-                      Effect.provideService(Rpc, rpc),
-                    ),
-                  )
-                : undefined;
+              const finalBlocks = unfinalizedLogBlocks.filter(
+                ({ number }) => number <= finalized.number,
+              );
+              unfinalizedLogBlocks = unfinalizedLogBlocks.filter(
+                ({ number }) => number > finalized.number,
+              );
 
               yield* withEvm(
                 Effect.gen(function* () {
-                  // Every enqueue takes a queue index onchain, so the evm
-                  // replays each one with its bytes once its block is final,
-                  // where no reorg undoes it. The next group force-executes it.
-                  for (const enqueued of unfinalizedEnqueues) {
-                    if (enqueued.number > finalized.number) continue;
-                    for (const log of enqueued.logs) {
-                      const queued = decodeForceInclusionQueued(log);
-                      const executeResult = yield* evm.execute({
-                        from: "0x0000000000000000000000000000000000000000",
-                        to: app.address,
-                        data: encodeEnqueueCalldata(queued),
-                        // An enqueue records its block's timestamp.
-                        block: toBlockParams(enqueued),
-                      });
-                      if (executeResult.status === "revert") {
-                        return yield* new EnqueueRevertedError(
-                          decodeRevert(app.abi, executeResult.data),
-                        );
-                      }
-                      if (executeResult.status === "halt") {
-                        return yield* new EnqueueHaltedError({
-                          reason: executeResult.reason,
-                        });
-                      }
-                      yield* evm.pruneJournals({
-                        journal_ids: [executeResult.journal_id],
-                      });
-                      invalidateStorageCache(
-                        executeResult.slot_writes.map((write) => write.slot),
-                      );
-                      Queue.offerUnsafe(inbox, { queueIndex: queued.index });
-                    }
-                  }
-                  unfinalizedEnqueues = unfinalizedEnqueues.filter(
-                    ({ number }) => number > finalized.number,
-                  );
-
-                  // A final settlement's journals can't be rewound.
                   const final = settlements.filter(
                     (settlement): settlement is LandedSettlement =>
                       settlement.status === "included" &&
@@ -1744,72 +1908,80 @@ export function createTypewriterEffect<
                     yield* Queue.offer(emits, emitBlock(block));
                   }
 
-                  // Once every settlement from the first revert on is final,
-                  // the chain is where the first started, and they all
-                  // execute again. A reorg can't undo a final revert.
-                  if (
-                    settlements.length === 0 ||
-                    !settlements.every(
-                      (settlement) =>
-                        settlement.status === "reverted" &&
-                        settlement.block.number <= finalized.number,
-                    )
-                  ) {
-                    return;
-                  }
-                  const rewound = settlements as LandedSettlement[];
-                  const first = rewound[0]!;
-                  // Only a late landing is fixed by executing again at a newer timestamp.
-                  if (
-                    first.timestamp <= first.block.timestamp &&
-                    first.block.timestamp - first.timestamp <=
-                      BigInt(EXPIRATION_MARGIN)
-                  ) {
-                    return yield* new SettlementRevertedError({
-                      transactionHash: first.hash,
+                  // A settlement past its window can only revert now.
+                  const expired = settlements.find(
+                    (settlement) =>
+                      settlement.status === "sent" &&
+                      finalized.timestamp >
+                        settlement.timestamp + BigInt(EXPIRATION_MARGIN),
+                  );
+                  if (expired !== undefined) {
+                    return yield* new RestartRequiredError({
+                      reason: `settlement ${expired.hash} passed its window without landing`,
                     });
                   }
-                  if (onchain !== first.fromExecutionHash) {
-                    return yield* new ResyncMismatchError({
-                      blockNumber: finalized.number,
-                      expected: first.fromExecutionHash,
-                      actual: onchain!,
-                    });
+
+                  // Each enqueue and force-execution, in its order onchain,
+                  // once its block is final, where no reorg undoes it.
+                  const statements: DbStatement<unknown>[] = [];
+                  const newPreimages: Hex.Hex[] = [];
+                  const queued: bigint[] = [];
+                  for (const block of finalBlocks) {
+                    for (const log of block.logs) {
+                      if (log.topics[0] === FORCE_INCLUSION_QUEUED) {
+                        const enqueue = yield* replayEnqueue(block, log);
+                        statements.push(...enqueue.statements);
+                        queued.push(enqueue.queueIndex);
+                      } else if (log.topics[0] === FORCE_EXECUTED) {
+                        // Settlements in flight started before it, so none of
+                        // them can land.
+                        if (settlements.length > 0) {
+                          return yield* new RestartRequiredError({
+                            reason: `queue index ${decodeForceExecuted(log)} was force-executed in block ${block.number}`,
+                          });
+                        }
+                        statements.push(
+                          ...(yield* replayForceExecution(
+                            block,
+                            decodeForceExecuted(log),
+                            newPreimages,
+                          )),
+                        );
+                      }
+                    }
                   }
-                  settlements = [];
-                  yield* evm.revertJournals({
-                    journal_ids: rewound.flatMap(
-                      ({ journalIds }) => journalIds,
-                    ),
-                  });
-                  invalidateStorageCache();
-                  nextExecutionIndex = first.fromExecutionIndex;
-                  const retried = discardedQueueIndexes.splice(0);
-                  write(
-                    deleteExecutionsFrom(
-                      app.mutationSchema,
+                  statements.push(
+                    ...insertKeccakPreimages(
                       app.typewriterSchema,
-                      nextExecutionIndex,
+                      newPreimages,
                     ),
                   );
-                  for (const { batch, queueIndexes } of rewound) {
-                    const received = (batch?.mutations ?? []).map(
-                      (mutation) => ({
-                        mutation: toUnexecuted(mutation as AcceptedMutation),
-                      }),
-                    );
-                    yield* executeGroup(received, queueIndexes, batch);
-                  }
-                  for (const queueIndex of retried) {
-                    Queue.offerUnsafe(inbox, { queueIndex });
-                  }
-                  yield* Effect.logWarning("Executed settlements again").pipe(
-                    Effect.annotateLogs({
-                      from_execution_index: first.fromExecutionIndex,
-                      rewound_count: rewound.length,
-                      settlement_count: settlements.length,
+
+                  // A new process starts from the checkpoint and emits events
+                  // only for the blocks after it, so the events queued so far,
+                  // this block's finalizations among them, are delivered
+                  // before it moves.
+                  const delivered = yield* Deferred.make<void>();
+                  yield* Queue.offer(emits, [
+                    Deferred.succeed(delivered, undefined).pipe(Effect.asVoid),
+                  ]);
+                  yield* Deferred.await(delivered);
+                  // The chain at `finalized` is revm before the first
+                  // settlement left, so a new process starts there.
+                  statements.push(
+                    ...moveCheckpoint(app.typewriterSchema, {
+                      block_number: finalized.number,
+                      block_hash: finalized.hash,
+                      execution_index:
+                        settlements[0]?.fromExecutionIndex ??
+                        nextExecutionIndex,
+                      next_batch_id: nextBatchId,
                     }),
                   );
+                  yield* commit(statements, []);
+                  for (const queueIndex of queued) {
+                    Queue.offerUnsafe(inbox, { queueIndex });
+                  }
                 }),
               );
               return;
@@ -1821,13 +1993,274 @@ export function createTypewriterEffect<
     );
 
     // -------------------------------------------------------------------------
+    // Recovery
+
+    // The signature covers the mutation, its data and its authorization, so
+    // it tells apart even an account's creation and its first mutation, which
+    // share a nonce.
+    const mutationKey = ({ name, authorization }: ReceivedMutation) =>
+      `${name}:${authorization.accountID.toLowerCase()}:${authorization.nonce}:${authorization.signature.toLowerCase()}`;
+    const batchIds = new Map(
+      stored.map(({ calldata, batch_id }) => [calldata, batch_id]),
+    );
+
+    // The chain from the checkpoint to that block, as the chain has it: each
+    // settlement, whoever sent it, from its calldata, each force-execution
+    // and each enqueue. The rows and slots past the checkpoint are replaced.
+    const reconcile: DbStatement<unknown>[] = [
+      ...deleteExecutionsFrom(
+        app.mutationSchema,
+        app.typewriterSchema,
+        checkpoint.execution_index,
+      ),
+    ];
+    const replayedPreimages: Hex.Hex[] = [];
+    const replayedBlocks = new Map<Hex.Hex, RuntimeBlock>();
+    const onchain = new Set<string>();
+    const onchainQueueIndexes = new Set<bigint>();
+    for (const chainLog of yield* readChainLogs(
+      app,
+      checkpoint.block_number,
+      reconciled.number,
+    )) {
+      const { block, log } = chainLog;
+      if (log.topics[0] === FORCE_INCLUSION_QUEUED) {
+        reconcile.push(...(yield* replayEnqueue(block, log)).statements);
+        continue;
+      }
+      if (log.topics[0] === FORCE_EXECUTED) {
+        const queueIndex = decodeForceExecuted(log);
+        onchainQueueIndexes.add(queueIndex);
+        reconcile.push(
+          ...(yield* replayForceExecution(
+            block,
+            queueIndex,
+            replayedPreimages,
+          )),
+        );
+        continue;
+      }
+      const settlement = decodeSettlement(app, chainLog.calldata!);
+      const fail = (reason: string) =>
+        new RecoveryError({
+          reason: `settlement ${log.transactionHash} in block ${block.number} ${reason}`,
+        });
+      if (settlement.fromExecutionHash !== (yield* readExecutionHash)) {
+        return yield* fail("starts at another executionHash than revm");
+      }
+      const at = { number: block.number, timestamp: settlement.timestamp };
+      const executions: Execution[] = [];
+      const included: IncludedMutation[] = [];
+      for (const mutation of settlement.mutations) {
+        onchain.add(mutationKey(mutation));
+        const result = yield* Effect.result(
+          executeMutation(mutation, replayedPreimages, at, "onchain"),
+        );
+        if (Result.isFailure(result)) {
+          return yield* fail(`fails in revm with ${result.failure._tag}`);
+        }
+        executions.push(result.success);
+        included.push(
+          updateMutationToIncluded(result.success.mutation, {
+            blockNumber: block.number,
+            blockHash: block.hash,
+            blockTimestamp: block.timestamp,
+            transactionHash: log.transactionHash,
+            transactionIndex: chainLog.transactionIndex,
+          }),
+        );
+      }
+      for (const queueIndex of settlement.queueIndexes) {
+        onchainQueueIndexes.add(queueIndex);
+        const execution = yield* executeEnqueue(
+          queueIndex,
+          replayedPreimages,
+          at,
+        );
+        if (execution === undefined) {
+          return yield* fail(`fails enqueue ${queueIndex} in revm`);
+        }
+        executions.push(execution);
+      }
+      // The log has the execution hash the settlement left onchain.
+      const left = yield* readExecutionHash;
+      if (left !== Hex.padLeft(log.data, 32)) {
+        return yield* fail(
+          `leaves executionHash ${log.data} onchain, but ${left} in revm`,
+        );
+      }
+      yield* evm.pruneJournals({
+        journal_ids: executions.map(
+          ({ executeResult }) => executeResult.journal_id,
+        ),
+      });
+      reconcile.push(
+        // Its rows are as accepted, and then as included in its block.
+        ...insertMutations(
+          app.mutationSchema,
+          included as unknown as AcceptedMutation[],
+        ),
+        ...insertStorageSlots(app.typewriterSchema, executions),
+        ...includeBlockMutations(app.mutationSchema, block, included),
+      );
+      const runtimeBlock = replayedBlocks.get(block.hash) ?? {
+        status: "included",
+        ...block,
+        batches: [],
+      };
+      replayedBlocks.set(block.hash, runtimeBlock);
+      if (included.length > 0) {
+        runtimeBlock.batches.push({
+          status: "included",
+          id: batchIds.get(chainLog.calldata!) ?? nextBatchId++,
+          mutations: included,
+        });
+      }
+    }
+    reconcile.push(
+      ...insertKeccakPreimages(app.typewriterSchema, replayedPreimages),
+    );
+    // Each replayed block is included and final: listeners see both, at
+    // least once, before the checkpoint moves past it.
+    const replayed = [...replayedBlocks.values()].flatMap((block) => {
+      const included = emitBlock(block);
+      block.status = "finalized";
+      for (const batch of block.batches) {
+        batch.status = "finalized";
+        for (const mutation of batch.mutations) {
+          (mutation as IncludedMutation).status = "finalized";
+        }
+      }
+      return [...included, ...emitBlock(structuredClone(block))];
+    });
+
+    // Each mutation and enqueue accepted since the checkpoint that isn't
+    // onchain executes again, in order, each settlement's as one group,
+    // before new work. A mutation now rejected is dropped.
+    const pending = stored
+      .map(({ calldata }) => {
+        const { mutations, queueIndexes } = decodeSettlement(app, calldata);
+        return {
+          mutations: mutations.filter(
+            (mutation) => !onchain.has(mutationKey(mutation)),
+          ),
+          queueIndexes: queueIndexes.filter(
+            (queueIndex) => !onchainQueueIndexes.has(queueIndex),
+          ),
+        };
+      })
+      .filter(
+        ({ mutations, queueIndexes }) =>
+          mutations.length > 0 || queueIndexes.length > 0,
+      );
+    const head = yield* requestBlock("latest");
+    latest = { number: head.number, timestamp: head.timestamp };
+    nextNonce = yield* requestNonce(app.relayer.address);
+    const reexecuted = {
+      statements: [] as DbStatement<unknown>[],
+      rejections: [] as Effect.Effect<void>[],
+      after: [] as Effect.Effect<void>[],
+    };
+    for (const { mutations, queueIndexes } of pending) {
+      const group = yield* executeGroup(
+        mutations.map((mutation) => ({ mutation })),
+        queueIndexes,
+        "accepted",
+      );
+      reexecuted.statements.push(...group.statements);
+      reexecuted.rejections.push(...group.rejections);
+      reexecuted.after.push(...group.after);
+    }
+
+    // Enqueues that are final and live, which no settlement executed yet:
+    // the next groups force-execute them.
+    const queueAt = queueLocations(app.storageLayout);
+    const queueLength = Hex.toBigInt(
+      Object.values(
+        yield* evm.readStorage({
+          address: app.address,
+          slots: [queueAt.length],
+        }),
+      )[0] ?? "0x0",
+    );
+    const entries = Array.from({ length: Number(queueLength) }, (_, i) => ({
+      queueIndex: BigInt(i),
+      ...queueAt.timestamp(BigInt(i)),
+    }));
+    const entryWords =
+      entries.length === 0
+        ? {}
+        : yield* evm.readStorage({
+            address: app.address,
+            slots: entries.map(({ slot }) => slot),
+          });
+    for (const { queueIndex, slot, shift } of entries) {
+      const word = Hex.toBigInt(
+        (entryWords as Record<Hex.Hex, Hex.Hex>)[slot] ?? "0x0",
+      );
+      if (((word >> shift) & 0xffffffffffn) !== 0n) {
+        Queue.offerUnsafe(inbox, { queueIndex });
+      }
+    }
+
+    /**
+     * Before the workers start: the replayed blocks' events and the
+     * rejections of mutations executed again are delivered, then the replay,
+     * the mutations executed again and the checkpoint commit in one
+     * transaction, then those are sent. A crash before the commit replays
+     * again.
+     */
+    const recover = Effect.gen(function* () {
+      const delivered = yield* Deferred.make<void>();
+      yield* Queue.offer(emits, [
+        ...replayed,
+        ...reexecuted.rejections,
+        Deferred.succeed(delivered, undefined).pipe(Effect.asVoid),
+      ]);
+      yield* Deferred.await(delivered);
+      yield* db.run([
+        ...reconcile,
+        ...reexecuted.statements,
+        ...restoreAcceptedAt(
+          app.mutationSchema,
+          checkpoint.execution_index,
+          acceptedAt,
+        ),
+        ...moveCheckpoint(app.typewriterSchema, {
+          block_number: reconciled.number,
+          block_hash: reconciled.hash,
+          execution_index:
+            settlements[0]?.fromExecutionIndex ?? nextExecutionIndex,
+          next_batch_id: nextBatchId,
+        }),
+      ]);
+      yield* Queue.offer(emits, reexecuted.after);
+      yield* Effect.logInfo("Recovered from the chain").pipe(
+        Effect.annotateLogs({
+          from_block: checkpoint.block_number,
+          to_block: reconciled.number,
+          replayed_block_count: replayedBlocks.size,
+          executed_again_count: pending.flatMap(({ mutations }) => mutations)
+            .length,
+        }),
+      );
+    });
+
+    // -------------------------------------------------------------------------
     // Programs
 
     const program = Effect.all(
-      [acceptProgram, writerProgram, emitterProgram, watchProgram],
-      {
-        concurrency: "unbounded",
-      },
+      [
+        emitterProgram,
+        recover.pipe(
+          Effect.andThen(
+            Effect.all([acceptProgram, writerProgram, watchProgram], {
+              concurrency: "unbounded",
+            }),
+          ),
+        ),
+      ],
+      { concurrency: "unbounded" },
     ).pipe(
       Effect.andThen(Effect.fail(new ProgramStoppedError())),
       Effect.raceFirst(lockLost),

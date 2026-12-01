@@ -399,7 +399,7 @@ export function expect(step: Step): Expected {
     return { executes: false, errors: [], resubmissionErrors: [] };
   }
   if (mutation.name === "AddCredential") {
-    return { executes: true, errors: [], resubmissionErrors: [] };
+    return { executes: true, errors: [], resubmissionErrors: ["InvalidNonce"] };
   }
   if (mutation.name === "RemoveCredential") {
     return credentialExpiresInS === undefined

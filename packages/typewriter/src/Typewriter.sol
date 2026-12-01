@@ -214,6 +214,12 @@ abstract contract Typewriter {
         uint256 index, uint8 mutation, bytes mutationData, bytes authorizationData, uint40 enqueuedTimestamp
     );
 
+    /// @notice A force-inclusion was executed by `forceExecute`, not by a settlement.
+    event ForceExecuted(uint256 index);
+
+    /// @notice A settlement executed, leaving `executionHash`.
+    event Settled(bytes32 executionHash);
+
     event SchedulerCredentialAdded(uint64 credentialID, SchedulerCredential credential);
     event SchedulerCredentialRemoved(uint64 credentialID);
 
@@ -228,7 +234,6 @@ abstract contract Typewriter {
 
     mapping(bytes32 => Account) internal accounts;
     QueuedMutation[] internal queue;
-    uint256 public executionIndex;
     bytes32 public executionHash;
     Scheduler internal scheduler;
 
@@ -281,7 +286,6 @@ abstract contract Typewriter {
             _setFreeMemoryPointer(freeMemoryPointer);
             _executionHash =
                 _accumulate(_executionHash, batch.mutations[i], batch.mutationData[i], batch.authorizationData[i]);
-            executionIndex++;
         }
 
         for (uint256 i; i < forceExecuteIndexes.length; i++) {
@@ -294,7 +298,6 @@ abstract contract Typewriter {
             _execute(queued.mutation, queued.mutationData, queued.authorizationData, timestamp);
             _setFreeMemoryPointer(freeMemoryPointer);
             _executionHash = _accumulate(_executionHash, queued.mutation, queued.mutationData, queued.authorizationData);
-            executionIndex++;
 
             delete queue[index];
         }
@@ -306,6 +309,7 @@ abstract contract Typewriter {
         );
 
         executionHash = _executionHash;
+        emit Settled(_executionHash);
     }
 
     function _accumulate(bytes32 hash, uint8 mutation, bytes memory mutationData, bytes memory authorizationData)
@@ -355,9 +359,9 @@ abstract contract Typewriter {
 
         _execute(queued.mutation, queued.mutationData, queued.authorizationData, block.timestamp);
         executionHash = _accumulate(executionHash, queued.mutation, queued.mutationData, queued.authorizationData);
-        executionIndex++;
 
         delete queue[index];
+        emit ForceExecuted(index);
     }
 
     function _execute(uint8 mutation, bytes memory mutationData, bytes memory authorizationData, uint256 timestamp)

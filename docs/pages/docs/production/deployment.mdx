@@ -116,7 +116,7 @@ If `relayer` isn't set, the scheduler is the relayer: send from the old schedule
 
 1. Fund the new relayer.
 2. Stop Typewriter.
-3. Start it with the new `relayer`.
+3. Start it with the new `relayer`. A settlement the old relayer sent can still land for a minute; if it does, Typewriter restarts and replays it.
 
 ## Relayer balance
 
@@ -128,7 +128,55 @@ Typewriter logs the balance at startup, and about once a minute:
 INFO  Relayer balance relayer=0x... balance_mon=12.5 spent_mon=0.03 runway_settlements=4166
 ```
 
-`runway_settlements` is how many more settlements the balance pays for at the recent average fee. Typewriter stops with a `RelayerBalanceError` when:
+`runway_settlements` is how many more settlements the balance pays for at the recent average fee. Typewriter stops with a `RelayerBalanceError` when the balance can't pay for one settlement of the most gas, 30 million gas at the current fees. Startup fails the same way.
 
-- **The balance can't pay for one settlement of the most gas**, 30 million gas at the current fees. Startup fails the same way.
-- **Something else spends from the relayer.** A higher balance than expected is logged as `Relayer was topped up`.
+When the balance drops by more than Typewriter's own fees, something else sent from the relayer and took a nonce, so Typewriter [restarts](#restarts) and reads both again. A higher balance than expected is logged as `Relayer was topped up`.
+
+## Restarts
+
+Typewriter can stop at any moment, from a deploy, a crash, or a lost database connection, and the next start picks up where it left off. The chain is the record; the database is rebuilt from it.
+
+- **A mutation is accepted once its row commits**, with the calldata of the settlement that carries it. A settlement is sent only after that.
+- **A start reconciles with the chain.** From the last checkpoint, a finalized block that the database records, it replays every settlement onchain from its calldata, whoever sent it, every `forceExecute` and every enqueue, and rebuilds the rows after the checkpoint from them. Then each mutation it accepted that isn't onchain executes again, in order, before new work.
+- **A mutation is dropped only when it no longer executes**, for example because its authorization expired while Typewriter was down. It gets a `"rejected"` event with the error.
+- **Events are delivered at least once.** After a restart, `accepted`, `included` and `finalized` can repeat, and an `accepted` event that the last process hadn't delivered yet can be skipped.
+- **An `execute` the process stops before answering fails with `TypewriterStoppedError`**, and the mutation may have been accepted. Look it up in the [mutation history](/docs/concepts/querying/mutation-history) by its account and nonce, or call `execute` again, which is rejected if its nonce was used.
+
+### Startup
+
+```text [startup.txt]
+1. Wait for the deployment's lock, for as long as another process holds it.
+2. Does the schema record the deployment?
+   no  → Is the contract already at its address?
+         yes → fail: restore the database, or use a new deployment name
+         no  → record the deployment and a checkpoint at a finalized block, in one transaction
+   yes → Another chain, schema version or contract code? → fail
+3. Does the contract have code? no → deploy it
+4. If settlements are stored, wait for the latest block to be final.
+5. Replay the chain from the checkpoint to that block: each settlement, force-execution
+   and enqueue, in order.
+6. Execute again each accepted mutation that isn't onchain, as new settlements.
+7. Commit the rows, and move the checkpoint to that block, in one transaction.
+8. Watch the chain from that block, and accept mutations.
+```
+
+A start that stopped after recording the deployment but before deploying it deploys it at step 3. The contract's address comes from the deployment name, so it's the same on every attempt.
+
+While running, Typewriter stops with `RestartRequiredError` when the chain goes another way than it expects: a settlement it didn't send lands, such as one the last process sent before it stopped, one of its own reverts or doesn't land within a minute, or someone's `forceExecute` lands while settlements are in flight. The next start reconciles with the chain. Run Typewriter under a supervisor that restarts it.
+
+## Rolling deploys
+
+One process runs a deployment at a time. It holds a Postgres advisory lock on the deployment's name for as long as it runs, so a new version can start next to the old one:
+
+1. **Start the new process.** It waits for the lock and logs `Waiting for another process to release the deployment`.
+2. **Stop the old process** with `SIGTERM`. It releases the lock as it exits.
+3. **The new process takes the lock**, resumes, and accepts mutations.
+
+`createTypewriter` resolves once the process holds the lock and has resumed, so mark the process ready from then on. An `execute` on the old process during the handoff fails with `TypewriterStoppedError`; send it to the new one.
+
+- **The contract stays the same.** A rolling deploy changes the server. Changed contract code needs a new deployment name.
+- **The schema version stays the same.** A Typewriter version with another schema version refuses the schema, so it needs a new deployment name.
+
+### Losing the lock
+
+The lock belongs to one database session, and Typewriter runs every query on that session. If the session ends, because Postgres restarted or the connection dropped, Typewriter stops with an error, and none of its writes commit after that, so a process that takes the lock next never misses one. Run Typewriter under a supervisor that restarts it.

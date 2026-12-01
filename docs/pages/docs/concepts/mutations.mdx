@@ -92,7 +92,7 @@ Typewriter checks your contract at startup and refuses to start if mutation code
 - **Block and transaction values**: `msg.*`, `tx.*`, `gasleft()`, `blockhash`, `blobhash`, and every `block.*` value except `block.chainid`.
 - **Other contracts and accounts**: external calls, `.call`, `.staticcall`, `.delegatecall`, `.send`, `.transfer`, `.balance`, `.code`, `.codehash`, `selfdestruct`, and creating contracts with `new`. Creating memory arrays and `bytes` with `new` is fine.
 - **Inline assembly**, which Typewriter can't check.
-- **Typewriter's internal state and functions**, such as `accounts` or `executionIndex`.
+- **Typewriter's internal state and functions**, such as `accounts` or `executionHash`.
 
 The error names the function and what it used:
 

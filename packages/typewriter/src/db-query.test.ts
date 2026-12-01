@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { asc } from "drizzle-orm";
 import { Effect } from "effect";
 import { makeDb } from "./db";
-import { dropSchema, migrate } from "./db-migrate";
+import { createSchema, dropSchema } from "./db-migrate";
 import { insertMutations } from "./db-query";
 import { createMutationSchema, createTypewriterSchema } from "./db-schema";
 import { builder } from "./db-transport";
@@ -42,7 +42,7 @@ function roundTrip(strings: readonly string[]) {
       mutations: { Memo: MEMO },
     });
     yield* Effect.acquireRelease(
-      migrate(
+      createSchema(
         db,
         schemaName,
         createTypewriterSchema(schemaName),
@@ -50,10 +50,9 @@ function roundTrip(strings: readonly string[]) {
         {
           chainId: 1,
           address: "0x0000000000000000000000000000000000000001",
-          codeHash: `0x${"00".repeat(32)}`,
           creationCodeHash: `0x${"00".repeat(32)}`,
         },
-        0n,
+        { number: 0n, hash: `0x${"00".repeat(32)}` },
       ),
       () => dropSchema(db, schemaName).pipe(Effect.orDie),
     );
