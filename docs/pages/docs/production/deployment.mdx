@@ -1,4 +1,4 @@
-# Deployment [Deploy the contract and run the server]
+# Deployment [Deploy the contract and run Typewriter]
 
 In dev mode, Typewriter deploys your contract to a fresh local chain on every start. In production, it deploys the contract on the first start and resumes it on every start after, so there's no separate deploy step.
 
@@ -180,3 +180,14 @@ One process runs a deployment at a time. It holds a Postgres advisory lock on th
 ### Losing the lock
 
 The lock belongs to one database session, and Typewriter runs every query on that session. If the session ends, because Postgres restarted or the connection dropped, Typewriter stops with an error, and none of its writes commit after that, so a process that takes the lock next never misses one. Run Typewriter under a supervisor that restarts it.
+
+## RPC providers
+
+`rpcUrl` takes one URL or a list. With a list, reads fail over to the next provider, and settlements are sent to every provider, so one that's slow or drops a transaction doesn't hold it up.
+
+## Logs
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `TYPEWRITER_LOG_LEVEL` | `trace`, `debug`, `info`, `warn`, `error` | `info` |
+| `TYPEWRITER_LOG_FORMAT` | `pretty`, `json` | `json` when `NODE_ENV` is `production`, otherwise `pretty` |

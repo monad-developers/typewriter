@@ -6,7 +6,7 @@ Typewriter executes mutations in milliseconds, long before the [underlying block
 
 An app that confirms actions before they land onchain usually ends up with two copies of its logic: the contract, and a backend that predicts what the contract will do. Every change has to be made twice, and any difference between them is a bug that shows up as a confirmation the chain later contradicts.
 
-Typewriter has one copy. Your [mutations](/docs/concepts/mutations) are Solidity, compiled into your contract, and that compiled contract is what runs in both places. On your server, Typewriter runs it in [revm](https://github.com/bluealloy/revm), an EVM implementation.
+Typewriter has one copy. Your [mutations](/docs/concepts/mutations) are Solidity, compiled into your contract, and that compiled contract is what runs in both places. Typewriter runs it in [revm](https://github.com/bluealloy/revm), an EVM implementation.
 
 Simulating a mutation runs everything that will run onchain: the [account checks](/docs/concepts/accounts/overview#what-typewriter-checks) and then your mutation's `execute`. If it reverts, the mutation is rejected with the Solidity error it reverted with. If it succeeds, it's accepted, and its effects are immediately visible through [`typewriter.state`](/docs/concepts/querying/current-state).
 
@@ -24,7 +24,7 @@ Only a call authorized by one of the [scheduler's](/docs/production/chain-integr
 
 ### Same environment
 
-A mutation can't observe anything that differs between your server and the chain. Typewriter checks your mutation code at startup, and refuses to start if it reads block or transaction values (`block.timestamp`, `msg.sender`, `gasleft()`, ...), calls or reads other contracts, or uses inline assembly. See [rules for mutation code](/docs/concepts/mutations#rules-for-mutation-code).
+A mutation can't observe anything that differs between Typewriter and the chain. Typewriter checks your mutation code at startup, and refuses to start if it reads block or transaction values (`block.timestamp`, `msg.sender`, `gasleft()`, ...), calls or reads other contracts, or uses inline assembly. See [rules for mutation code](/docs/concepts/mutations#rules-for-mutation-code).
 
 With those ruled out, a mutation's result depends only on the contract's storage and its own inputs.
 

@@ -4,7 +4,7 @@ Users approve a mutation by signing it with one of their account's [credentials]
 
 ## Get the manifest
 
-The manifest describes what a signature covers: the chain and contract address of your deployment, and each mutation's ID and params. Every signature is bound to it, so a signature for one mutation can't be used for a   different mutation, or replayed against another deployment.
+The manifest describes what a signature covers: the chain and contract address of your deployment, and each mutation's ID and params. Every signature is bound to it, so a signature for one mutation can't be used for a different mutation, or replayed against another deployment.
 
 Typewriter builds the manifest from your contract as `typewriter.manifest`. It's plain JSON, so serve it from your server and fetch it in the client:
 
@@ -86,7 +86,7 @@ const transfer = await signer.signMutation({ // [!code focus]
   expiration: Math.floor(Date.now() / 1000) + 120, // [!code focus]
 }); // [!code focus]
 
-// ... send `transfer` to the server, which executes it with `typewriter.execute()`
+// ... send `transfer` to your server, which executes it with `typewriter.execute()`
 ```
 
 ## Signing by key type

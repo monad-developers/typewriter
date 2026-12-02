@@ -46,6 +46,8 @@ const recent = await db
 
 Typewriter owns these tables. Read from them, and keep your app's own data in tables of your own.
 
+Rows whose `block_number` isn't finalized can still change: a [reorg](/docs/production/chain-integration#reorgs) clears their block columns, and a [restart](/docs/production/deployment#restarts) rebuilds the rows after its last checkpoint from the chain, executing again the mutations that didn't land, possibly with different `execution_index` values.
+
 ## Column types
 
 Param columns are typed from their Solidity type:
