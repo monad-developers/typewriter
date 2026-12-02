@@ -36,7 +36,9 @@ import {
   type DeployedTypewriterApp,
   deployedApp,
   type MutationsConfig,
+  type PrivilegedMutationName,
   type SequencingConfig,
+  type SignedMutationName,
   type StorageConfig,
   type TypewriterApp,
   type TypewriterManifest,
@@ -77,11 +79,16 @@ import {
   encodeBatchArg,
   encodeEnqueueCalldata,
   encodeExecuteCalldata,
+  encodeMutationCalldata,
   type SchedulerAuthorization,
 } from "./encoding";
 import { accessList, gasLimit, groupByGas, settlementGas } from "./gas";
 import { durationMs, startTimer } from "./logger";
-import { executeInputSchema, mutationNameGuard } from "./mutation-schema";
+import {
+  executeInputSchema,
+  mutationNameGuard,
+  privilegedParamsSchema,
+} from "./mutation-schema";
 import {
   decodeSettlement,
   FORCE_EXECUTED,
@@ -147,6 +154,7 @@ import type {
   MutationEvent,
   MutationListener,
   On,
+  PrivilegedMutationParams,
   ReceivedMutation,
   RejectedMutation,
   RuntimeBatch,
@@ -190,8 +198,19 @@ export type TypewriterEffect<
    * its state is empty. `false` when it resumed an existing deployment.
    */
   isNewDeployment: boolean;
-  execute: <const name extends keyof mutationsConfig & string>(
+  execute: <const name extends SignedMutationName<mutationsConfig>>(
     submitted: TypewriterMutationInput<mutationsConfig, name>,
+  ) => Effect.Effect<void, ExecuteError>;
+  /**
+   * Executes a privileged mutation as the scheduler, with no account or
+   * signature: the scheduler's authority over the app. Only call it from your
+   * own trusted code, never with input a client chose.
+   */
+  executePrivileged: <
+    const name extends PrivilegedMutationName<mutationsConfig>,
+  >(
+    name: name,
+    params: PrivilegedMutationParams<mutationsConfig, name>,
   ) => Effect.Effect<void, ExecuteError>;
   on: On<sequencingConfig, mutationsConfig, Effect.Effect<() => void>>;
   /**
@@ -877,11 +896,30 @@ export function createTypewriterEffect<
     const batchListeners = new Set<BatchListener>();
     const blockListeners = new Set<BlockListener<"fifo" | "batch">>();
 
-    const isMutationName = mutationNameGuard(Object.keys(app.mutations));
+    // `execute` takes only the mutations accounts sign, and `executePrivileged`
+    // only the privileged ones, which encode with no authorization.
+    const signedMutations = Object.entries(app.mutations).filter(
+      ([, config]) => config.privileged !== true,
+    );
+    const privilegedMutations = Object.entries(app.mutations).filter(
+      ([, config]) => config.privileged === true,
+    );
+    const isMutationName = mutationNameGuard(
+      signedMutations.map(([name]) => name),
+    );
+    const isPrivilegedMutationName = mutationNameGuard(
+      privilegedMutations.map(([name]) => name),
+    );
     const executeInputSchemas = new Map(
-      Object.entries(app.mutations).map(([name, config]) => [
+      signedMutations.map(([name, config]) => [
         name,
         executeInputSchema(name, config.params),
+      ]),
+    );
+    const privilegedParamsSchemas = new Map(
+      privilegedMutations.map(([name, config]) => [
+        name,
+        privilegedParamsSchema(config.params),
       ]),
     );
     const batchOrderByName = new Map(
@@ -1148,6 +1186,8 @@ export function createTypewriterEffect<
     ): Effect.Effect<void, MutationExpiresTooSoonError> =>
       Effect.gen(function* () {
         const { authorization } = mutation;
+        // A privileged mutation doesn't expire.
+        if (authorization === undefined) return;
         if (
           authorization.expiration !== 0 &&
           authorization.expiration < minExpiration
@@ -2003,9 +2043,14 @@ export function createTypewriterEffect<
 
     // The signature covers the mutation, its data and its authorization, so
     // it tells apart even an account's creation and its first mutation, which
-    // share a nonce.
-    const mutationKey = ({ name, authorization }: ReceivedMutation) =>
-      `${name}:${authorization.accountID.toLowerCase()}:${authorization.nonce}:${authorization.signature.toLowerCase()}`;
+    // share a nonce. A privileged mutation has no signature, so two with the
+    // same params share a key, and `onchain` counts each key's executions.
+    const mutationKey = (mutation: ReceivedMutation) => {
+      const { name, authorization } = mutation;
+      return authorization === undefined
+        ? `${name}:${encodeMutationCalldata(mutation)}`
+        : `${name}:${authorization.accountID.toLowerCase()}:${authorization.nonce}:${authorization.signature.toLowerCase()}`;
+    };
     const batchIds = new Map(
       stored.map(({ calldata, batch_id }) => [calldata, batch_id]),
     );
@@ -2022,7 +2067,7 @@ export function createTypewriterEffect<
     ];
     const replayedPreimages: Hex.Hex[] = [];
     const replayedBlocks = new Map<Hex.Hex, RuntimeBlock>();
-    const onchain = new Set<string>();
+    const onchain = new Map<string, number>();
     const onchainQueueIndexes = new Set<bigint>();
     for (const chainLog of yield* readChainLogs(
       app,
@@ -2058,7 +2103,8 @@ export function createTypewriterEffect<
       const executions: Execution[] = [];
       const included: IncludedMutation[] = [];
       for (const mutation of settlement.mutations) {
-        onchain.add(mutationKey(mutation));
+        const key = mutationKey(mutation);
+        onchain.set(key, (onchain.get(key) ?? 0) + 1);
         const result = yield* Effect.result(
           executeMutation(mutation, replayedPreimages, at, "onchain"),
         );
@@ -2151,9 +2197,15 @@ export function createTypewriterEffect<
         );
         return {
           timestamp,
-          mutations: mutations.filter(
-            (mutation) => !onchain.has(mutationKey(mutation)),
-          ),
+          // In order, so of two privileged mutations with the same params,
+          // the first is the one that landed.
+          mutations: mutations.filter((mutation) => {
+            const key = mutationKey(mutation);
+            const landed = onchain.get(key) ?? 0;
+            if (landed === 0) return true;
+            onchain.set(key, landed - 1);
+            return false;
+          }),
           queueIndexes: queueIndexes.filter(
             (queueIndex) => !onchainQueueIndexes.has(queueIndex),
           ),
@@ -2321,6 +2373,46 @@ export function createTypewriterEffect<
           config: app.mutations[name]!,
         } as const satisfies ReceivedMutation;
 
+        return yield* receiveMutation(runtimeMutation);
+      });
+      return awaitAcceptance(receive);
+    }
+
+    /**
+     * Executes a privileged mutation as the scheduler: one with no account or
+     * signature, which the settlement's scheduler authorization authorizes.
+     */
+    function executePrivileged(
+      name: string,
+      params: unknown,
+    ): Effect.Effect<void, ExecuteError> {
+      const receive = Effect.gen(function* () {
+        if (!isPrivilegedMutationName(name)) {
+          return yield* new UnknownMutationError({ mutation: name });
+        }
+        const decodedParams = yield* Schema.decodeUnknownEffect(
+          privilegedParamsSchemas.get(name)!,
+        )(structuredClone(params)).pipe(
+          Effect.mapError(
+            (cause) => new InvalidMutationError({ mutation: name, cause }),
+          ),
+        );
+        const runtimeMutation = {
+          name,
+          params: decodedParams,
+          authorization: undefined,
+          status: "received",
+          config: app.mutations[name]!,
+        } as const satisfies ReceivedMutation;
+
+        return yield* receiveMutation(runtimeMutation);
+      });
+      return awaitAcceptance(receive);
+    }
+
+    /** Queues a received mutation for the accept worker. */
+    function receiveMutation(runtimeMutation: ReceivedMutation) {
+      return Effect.gen(function* () {
         yield* Effect.logDebug("Received mutation").pipe(
           Effect.annotateLogs({
             mutation: runtimeMutation.name,
@@ -2336,15 +2428,27 @@ export function createTypewriterEffect<
         const acceptStartedAt = yield* startTimer;
         Queue.offerUnsafe(inbox, { mutation: runtimeMutation, reply });
         return { runtimeMutation, reply, acceptStartedAt };
-      }).pipe(
-        // Mutations queue in the order `execute` is called. Otherwise the
-        // fiber could yield to another `execute` call once it runs past its op
-        // budget, for example while decoding a large mutation.
-        Effect.provideService(Scheduler.PreventSchedulerYield, true),
-      );
+      });
+    }
 
+    /** Receives a mutation, then waits until it is accepted or rejected. */
+    function awaitAcceptance(
+      receive: Effect.Effect<
+        {
+          runtimeMutation: ReceivedMutation;
+          reply: Deferred.Deferred<AcceptedMutation, ExecuteMutationError>;
+          acceptStartedAt: bigint;
+        },
+        ExecuteError
+      >,
+    ): Effect.Effect<void, ExecuteError> {
       return Effect.gen(function* () {
-        const { runtimeMutation, reply, acceptStartedAt } = yield* receive;
+        const { runtimeMutation, reply, acceptStartedAt } = yield* receive.pipe(
+          // Mutations queue in the order they are submitted. Otherwise the
+          // fiber could yield to another call once it runs past its op
+          // budget, for example while decoding a large mutation.
+          Effect.provideService(Scheduler.PreventSchedulerYield, true),
+        );
 
         const acceptedMutation = yield* Deferred.await(reply).pipe(
           // The caller gets the error, and a failure that stops the runtime is
@@ -2409,6 +2513,7 @@ export function createTypewriterEffect<
       address: app.address,
       isNewDeployment: deployment.isNewDeployment,
       execute,
+      executePrivileged,
       on,
       program,
     } as TypewriterEffect<storageConfig, mutationsConfig, sequencingConfig>;

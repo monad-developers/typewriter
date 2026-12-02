@@ -5,8 +5,10 @@ import type {
   AbiParametersToValue,
   MutationConfig,
   MutationsConfig,
+  PrivilegedMutationName,
   ResolvedTypewriterMutationConfig,
   SequencingConfig,
+  SignedMutationName,
 } from "./config";
 import type { KeyType, SchedulerRole } from "./typewriter-constants";
 import type { ExecuteMutationError } from "./typewriter-errors";
@@ -92,9 +94,10 @@ export type TypewriterMutation<
 
 export type TypewriterMutationInput<
   mutationsConfig extends Record<string, MutationConfig>,
-  name extends keyof mutationsConfig & string = keyof mutationsConfig & string,
+  name extends
+    SignedMutationName<mutationsConfig> = SignedMutationName<mutationsConfig>,
 > = {
-  [name in keyof mutationsConfig & string]: {
+  [name in SignedMutationName<mutationsConfig>]: {
     /** The mutation as it was signed. */
     mutation: {
       name: name;
@@ -104,6 +107,12 @@ export type TypewriterMutationInput<
     signature: Hex.Hex;
   };
 }[name];
+
+/** The params `executePrivileged` takes for the privileged mutation `name`. */
+export type PrivilegedMutationParams<
+  mutationsConfig extends Record<string, MutationConfig>,
+  name extends PrivilegedMutationName<mutationsConfig>,
+> = ExecuteInput<MutationParamsForName<name, mutationsConfig[name]>>;
 
 export type MutationStatus =
   | "received"
@@ -118,7 +127,8 @@ export type BlockStatus = "included" | "finalized" | "removed";
 type MutationBase = {
   name: string;
   params: unknown;
-  authorization: Authorization;
+  /** `undefined` for a privileged mutation, which has no account or signature. */
+  authorization: Authorization | undefined;
   config: ResolvedTypewriterMutationConfig;
 };
 
@@ -213,11 +223,19 @@ type ToMutationEvent<
   mutation,
   name extends string,
   params,
+  privileged extends boolean,
 > = mutation extends unknown
-  ? Omit<mutation, RuntimeOnlyField | "name" | "params"> & {
-      name: name;
-      params: params;
-    }
+  ? privileged extends true
+    ? Omit<mutation, RuntimeOnlyField | "name" | "params" | "authorization"> & {
+        name: name;
+        params: params;
+        authorization: undefined;
+      }
+    : Omit<mutation, RuntimeOnlyField | "name" | "params" | "authorization"> & {
+        name: name;
+        params: params;
+        authorization: Authorization;
+      }
   : never;
 
 export type MutationEvent<
@@ -226,7 +244,8 @@ export type MutationEvent<
   [name in keyof mutationsConfig & string]: ToMutationEvent<
     RuntimeMutation,
     name,
-    MutationParamsForName<name, mutationsConfig[name]>
+    MutationParamsForName<name, mutationsConfig[name]>,
+    mutationsConfig[name] extends { readonly privileged: true } ? true : false
   >;
 }[keyof mutationsConfig & string];
 

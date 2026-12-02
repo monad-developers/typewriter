@@ -100,6 +100,7 @@ function isRootSchedulerCredential(uint40 expiration, SchedulerRole role) pure r
 }
 
 error UnknownMutation(uint8 mutation);
+error UnknownPrivilegedMutation(uint8 mutation);
 error InvalidSignature(KeyType keyType);
 error AccountAlreadyExists(bytes32 accountID);
 error AccountNotFound(bytes32 accountID);
@@ -228,6 +229,7 @@ abstract contract Typewriter {
     error LengthMismatch();
     error ExecutionHashMismatch(bytes32 expected, bytes32 received);
     error InvalidSettlementTimestamp(uint256 timestamp);
+    error PrivilegedMutationNotForceable();
 
     bytes32 internal immutable DOMAIN_SEPARATOR;
     uint256 internal immutable FORCE_INCLUSION_DELAY = 5 minutes;
@@ -261,6 +263,13 @@ abstract contract Typewriter {
 
     function dispatch(uint8 mutation, bytes memory mutationData, bytes32 accountID) internal virtual;
 
+    /// @notice Runs a privileged mutation: one only the scheduler submits, with no account or signature. A batch
+    /// entry is privileged when its authorization data is empty, and `mutation` is then a `PrivilegedMutation` ID.
+    /// The settlement's scheduler authorization is what authorizes it, so it can't be force-included.
+    function dispatchPrivileged(uint8 mutation, bytes memory) internal virtual {
+        revert UnknownPrivilegedMutation(mutation);
+    }
+
     function execute(
         bytes32 fromExecutionHash,
         uint40 timestamp,
@@ -282,7 +291,11 @@ abstract contract Typewriter {
 
         for (uint256 i; i < batch.mutations.length; i++) {
             uint256 freeMemoryPointer = _getFreeMemoryPointer();
-            _execute(batch.mutations[i], batch.mutationData[i], batch.authorizationData[i], timestamp);
+            if (batch.authorizationData[i].length == 0) {
+                dispatchPrivileged(batch.mutations[i], batch.mutationData[i]);
+            } else {
+                _execute(batch.mutations[i], batch.mutationData[i], batch.authorizationData[i], timestamp);
+            }
             _setFreeMemoryPointer(freeMemoryPointer);
             _executionHash =
                 _accumulate(_executionHash, batch.mutations[i], batch.mutationData[i], batch.authorizationData[i]);
@@ -336,6 +349,7 @@ abstract contract Typewriter {
         external
         returns (uint256)
     {
+        if (authorizationData.length == 0) revert PrivilegedMutationNotForceable();
         uint256 index = queue.length;
         uint40 enqueuedTimestamp = uint40(block.timestamp);
         queue.push(

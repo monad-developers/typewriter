@@ -447,6 +447,78 @@ ${app("")}`),
   );
 });
 
+/** A privileged mutation library for `name`: its execute takes no account. */
+function privilegedMutation(name: string, fields = "uint256 price;"): string {
+  return `
+library ${name}Mutation {
+    struct ${name} { ${fields} }
+
+    function execute(State storage state, ${name} memory mutation) internal {}
+}`;
+}
+
+test("parseSolidity reads privileged mutations in their own ID space", () => {
+  const { mutations } = parse(`
+${mutation("Add")}
+${privilegedMutation("SetPrice")}
+${privilegedMutation("Halt", "bool halted;")}
+${app("enum Mutation { Add } enum PrivilegedMutation { SetPrice, Halt }")}`);
+  expect(mutations["Add"]).toEqual({
+    id: 0,
+    params: [{ name: "amount", type: "uint256" }],
+  });
+  expect(mutations["SetPrice"]).toEqual({
+    id: 0,
+    params: [{ name: "price", type: "uint256" }],
+    privileged: true,
+  });
+  expect(mutations["Halt"]).toEqual({
+    id: 1,
+    params: [{ name: "halted", type: "bool" }],
+    privileged: true,
+  });
+});
+
+test("parseSolidity errors when a privileged mutation takes an account", () => {
+  expect(() =>
+    parse(`
+${mutation("Add")}
+${mutation("SetPrice", "uint256 price;")}
+${app("enum Mutation { Add } enum PrivilegedMutation { SetPrice }")}`),
+  ).toThrowErrorMatchingInlineSnapshot(
+    `"SetPriceMutation must declare \`struct SetPrice\` with the mutation's params and \`function execute(State storage state, SetPrice memory mutation) internal\`"`,
+  );
+});
+
+test("parseSolidity errors when a privileged mutation shares a name", () => {
+  expect(() =>
+    parse(`
+${mutation("Add")}
+${app("enum Mutation { Add } enum PrivilegedMutation { Add }")}`),
+  ).toThrowErrorMatchingInlineSnapshot(
+    `"PrivilegedMutation.Add is also a member of Mutation; each mutation needs its own name"`,
+  );
+  expect(() =>
+    parse(`
+${mutation("Add")}
+${app("enum Mutation { Add } enum PrivilegedMutation { CreateAccount }")}`),
+  ).toThrowErrorMatchingInlineSnapshot(
+    `"PrivilegedMutation.CreateAccount is reserved by typewriter; rename it"`,
+  );
+});
+
+test("parseSolidity checks privileged mutations for determinism", () => {
+  expect(() =>
+    parse(`
+${mutation("Add")}
+library SetPriceMutation {
+    struct SetPrice { uint256 price; }
+    function execute(State storage state, SetPrice memory) internal { state.total = block.timestamp; }
+}
+${app("enum Mutation { Add } enum PrivilegedMutation { SetPrice }")}`),
+  ).toThrow(/block\.timestamp/);
+});
+
 test("parseSolidity errors when a mutation has a built-in name", () => {
   expect(() =>
     parse(app("enum Mutation { CreateAccount }")),

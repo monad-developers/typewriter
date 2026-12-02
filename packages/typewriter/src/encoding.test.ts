@@ -11,6 +11,7 @@ import {
   toHex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import type { DeployedTypewriterApp } from "./config";
 import {
   decodeAuthorizationCalldata,
   decodeMutationCalldata,
@@ -27,6 +28,7 @@ import {
   schedulerRemoveCredentialTypedData,
   secp256k1SchedulerCredential,
 } from "./encoding";
+import { decodeSettlement } from "./recovery";
 import {
   AUTHORIZATION_ABI_PARAMS,
   EXECUTE_EIP712_TYPES,
@@ -509,4 +511,66 @@ test("schedulerCredentialCalldata sends the change that was signed, from the typ
       data: schedulerCredentialCalldata(remove, authorization),
     }).args,
   ).toEqual([4n, remove.message.nonce, 77, authorization]);
+});
+
+test("a privileged mutation encodes with no authorization and decodes in its own ID space", () => {
+  const ping = {
+    id: 0,
+    params: [{ name: "amount", type: "uint256" }],
+  } as const;
+  const setPrice = {
+    id: 0,
+    params: [{ name: "price", type: "uint256" }],
+    privileged: true,
+  } as const;
+  const authorization = {
+    accountID: `0x${"aa".repeat(32)}`,
+    credentialID: 1n,
+    nonce: 2n,
+    expiration: 0,
+    signature: "0x1234",
+  } as const;
+  const batch = encodeBatchArg([
+    { config: setPrice, params: { price: 7n }, authorization: undefined },
+    { config: ping, params: { amount: 9n }, authorization },
+  ]);
+  expect(batch.mutations).toEqual([0, 0]);
+  expect(batch.authorizationData[0]).toBe("0x");
+
+  const app = {
+    mutations: { Ping: ping, SetPrice: setPrice },
+  } as unknown as DeployedTypewriterApp;
+  const calldata = encodeExecuteCalldata(
+    `0x${"00".repeat(32)}`,
+    1n,
+    batch,
+    [],
+    {
+      credentialID: 0n,
+      signature: "0x",
+    },
+  );
+  const { mutations } = decodeSettlement(app, calldata);
+  expect(
+    mutations.map(({ name, params, authorization }) => ({
+      name,
+      params,
+      authorization,
+    })),
+  ).toEqual([
+    { name: "SetPrice", params: { price: 7n }, authorization: undefined },
+    { name: "Ping", params: { amount: 9n }, authorization },
+  ]);
+});
+
+test("a mutation that isn't privileged needs an authorization", () => {
+  expect(() =>
+    encodeBatchArg([
+      {
+        config: { id: 0, params: [] },
+        params: {},
+        authorization: undefined,
+      },
+    ]),
+  ).toThrow("A mutation that isn't privileged needs an authorization");
 });
