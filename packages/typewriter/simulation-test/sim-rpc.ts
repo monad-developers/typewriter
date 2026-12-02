@@ -23,10 +23,19 @@ export function makeSimTransport({
   plan,
   chain,
   index,
+  onSent,
+  relay,
 }: {
   plan: Plan;
   chain: Chain;
   index: number;
+  /** Called when the chain has a transaction the runtime sent. */
+  onSent?: () => void;
+  /**
+   * Runs a delayed pass-on of a sent transaction, apart from the runtime,
+   * which can stop first. Without it, every transaction passes on at once.
+   */
+  relay?: (pass: Effect.Effect<void>) => Effect.Effect<void>;
 }): RpcTransport {
   const origin = `sim-${index}`;
   const {
@@ -35,6 +44,7 @@ export function makeSimTransport({
     applyThenErrorRate,
     lagMs,
     slowRate,
+    rangePastHead = "error",
   } = plan.transports[index]!;
 
   const occurrences = new Map<string, number>();
@@ -48,7 +58,7 @@ export function makeSimTransport({
         (yield* Clock.currentTimeMillis) - lagMs,
         plan.chain.genesisTimestamp * 1000,
       );
-      const result = yield* chain.read(request, asOfMs);
+      const result = yield* chain.read(request, asOfMs, { rangePastHead });
       if (result !== undefined) return result;
       return yield* new RpcResponseError({
         method: request.method,
@@ -104,7 +114,25 @@ export function makeSimTransport({
       ) {
         return Hash.keccak256((request.params as [Hex.Hex])[0]);
       }
+      // A node that passes a transaction on late. It answers with its hash,
+      // as when it was passed on at once.
+      if (method === "eth_sendRawTransaction" && relay !== undefined) {
+        const delayMs = new Rng(
+          plan.seed,
+          `${index}:${key}:${occurrence}:propagation`,
+        ).weighted(plan.chain.propagationDelaysMs ?? [[0, 1]]);
+        if (delayMs > 0) {
+          yield* relay(
+            Effect.sleep(Duration.millis(delayMs)).pipe(
+              Effect.andThen(Effect.exit(read(request))),
+              Effect.andThen(Effect.sync(() => onSent?.())),
+            ),
+          );
+          return Hash.keccak256((request.params as [Hex.Hex])[0]);
+        }
+      }
       const result = yield* read(request);
+      if (method === "eth_sendRawTransaction") onSent?.();
       if (draw < errorRate + applyThenErrorRate) return yield* injected();
       if (slowRate > 0) {
         // Its own generator, so seeds without slow requests draw as before.

@@ -19,19 +19,11 @@ export const STORAGE_LAYOUT = {
       type: "t_array(t_struct(QueuedMutation)803_storage)dyn_storage",
     },
     {
-      astId: 862,
-      contract: "src/Assessment.sol:Assessment",
-      label: "executionIndex",
-      offset: 0,
-      slot: "2",
-      type: "t_uint256",
-    },
-    {
       astId: 864,
       contract: "src/Assessment.sol:Assessment",
       label: "executionHash",
       offset: 0,
-      slot: "3",
+      slot: "2",
       type: "t_bytes32",
     },
     {
@@ -39,7 +31,7 @@ export const STORAGE_LAYOUT = {
       contract: "src/Assessment.sol:Assessment",
       label: "scheduler",
       offset: 0,
-      slot: "4",
+      slot: "3",
       type: "t_struct(Scheduler)159_storage",
     },
     {
@@ -47,7 +39,7 @@ export const STORAGE_LAYOUT = {
       contract: "src/Assessment.sol:Assessment",
       label: "state",
       offset: 0,
-      slot: "7",
+      slot: "6",
       type: "t_struct(State)2356_storage",
     },
   ],

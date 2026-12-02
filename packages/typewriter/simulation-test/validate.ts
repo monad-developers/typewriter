@@ -2,7 +2,7 @@ import { abiParametersToValues } from "abipg";
 import { asc } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import { Effect, Exit } from "effect";
-import { Hash, Hex } from "ox";
+import { Hex } from "ox";
 import { createStorageView, type StorageView } from "storage-layout";
 import { encodeFunctionData } from "viem";
 import type { DeployedTypewriterApp } from "../src/config";
@@ -18,11 +18,7 @@ import { creationCodeHash } from "../src/deploy";
 import { EMPTY_BATCH, encodeExecuteCalldata } from "../src/encoding";
 import type { RpcRequest } from "../src/rpc-transport";
 import { EXPIRATION_MARGIN, TYPEWRITER_ABI } from "../src/typewriter-constants";
-import type {
-  BlockEvent,
-  MutationEvent,
-  MutationStatus,
-} from "../src/typewriter-types";
+import type { BlockEvent, MutationEvent } from "../src/typewriter-types";
 import type { AppMutationName, Mutation } from "./assessment";
 import type {
   AssessmentMutations,
@@ -33,6 +29,8 @@ import { type Executed, type Onchain, readOnchain } from "./onchain";
 import type { Plan } from "./plan";
 import {
   errorName,
+  type Lifecycle,
+  lifecycles,
   mutationKey,
   type Result,
   type Run,
@@ -59,6 +57,7 @@ type Params = {
 export function validate(params: Params): Effect.Effect<{
   gasUsed: bigint;
   gasLimit: bigint;
+  forceExecutions: number;
 }> {
   return Effect.gen(function* () {
     const { app, chain, run } = params;
@@ -89,6 +88,7 @@ export function validate(params: Params): Effect.Effect<{
     return {
       gasUsed: succeeded.reduce((sum, { gasUsed }) => sum + gasUsed, 0n),
       gasLimit: succeeded.reduce((sum, { gasLimit }) => sum + gasLimit, 0n),
+      forceExecutions: onchain.forceExecutions.length,
     };
   });
 }
@@ -122,18 +122,16 @@ function makeCheck(run: Run): Check {
 
 /**
  * Every settlement succeeded, reverted because it landed after the delay its
- * pinned timestamp allows, or reverted right after one that reverted. Settlements executed only submitted
+ * pinned timestamp allows, or reverted right after one that reverted or a
+ * force-execution someone else sent. Settlements executed only submitted
  * mutations, each once.
  */
 function checkSettlements(check: Check, onchain: Onchain) {
-  onchain.settlements.forEach((settlement, i) => {
-    if (settlement.mismatched) {
-      if (!settlement.reverted || !onchain.settlements[i - 1]?.reverted) {
-        check.fail(
-          `settlement ${settlement.transactionHash} executed from the wrong execution hash, but the settlement before it did not revert`,
-        );
-      }
-    } else if (settlement.reverted && !settlement.late) {
+  onchain.settlements.forEach((settlement) => {
+    // One that started from another execution hash, after a revert, a
+    // force-execution, or an earlier runtime's settlement that landed after a
+    // restart, reverts; any other revert is a late landing.
+    if (!settlement.mismatched && settlement.reverted && !settlement.late) {
       check.fail(
         `settlement ${settlement.transactionHash} reverted, but it landed in block ${settlement.blockNumber} within the delay its pinned timestamp allows`,
       );
@@ -162,6 +160,7 @@ function checkSettlements(check: Check, onchain: Onchain) {
 function checkOutcomes(check: Check, run: Run, onchain: Onchain) {
   const executed = executedByKey(onchain);
   const events = eventsByKey(run);
+  const dropped = droppedKeys(run);
 
   for (const submission of run.submissions) {
     const { label, key, via, expected } = submission;
@@ -169,9 +168,15 @@ function checkOutcomes(check: Check, run: Run, onchain: Onchain) {
     const rejections = (events.get(key) ?? []).flatMap((event) =>
       event.status === "rejected" ? [errorName(event.error)] : [],
     );
-    const allowed = submission.resubmitted
-      ? [...expected.errors, ...expected.resubmissionErrors]
-      : expected.errors;
+    // A call after a crash interrupted one is a resubmission, if the
+    // interrupted call was accepted.
+    const again =
+      submission.resubmitted ||
+      submission.results.some((result) => result.calls > 1);
+    const allowed = [
+      ...expected.errors,
+      ...(again ? [...expected.resubmissionErrors, ...LATE_ERRORS] : []),
+    ];
     const want =
       allowed.length === 0
         ? "no rejection"
@@ -187,23 +192,41 @@ function checkOutcomes(check: Check, run: Run, onchain: Onchain) {
         check.fail(`${label}: rejected with ${error}, want ${want}`);
       }
     }
+    // A call's margin check refuses an expired authorization or credential
+    // before it executes, so only a runtime executing the mutation again
+    // rejects it as expired, and that drop is final: the mutation must never
+    // execute onchain after it.
+    const expiredDrop = rejections.find(
+      (error) =>
+        error === "AuthorizationExpired" || error === "CredentialExpired",
+    );
+    if (onChain !== undefined && expiredDrop !== undefined) {
+      check.fail(
+        `${label}: dropped with ${expiredDrop}, but executed onchain at ${onChain.executionIndex}. ${trail(run, key)}`,
+      );
+    }
     if (via === "enqueue" && events.has(key)) {
       check.fail(`${label}: has mutation events, want none`);
     }
     const [first, resubmission] = submission.results;
     if (
       onChain === undefined &&
-      expected.executes &&
-      rejections.length === 0 &&
-      // An enqueue has no events, so no one sees a rejection it allows.
-      // `checkQueue` checks that no one can force-execute it either.
-      !(via === "enqueue" && expected.errors.length > 0) &&
-      (first === undefined || first.error === undefined)
+      (via === "enqueue"
+        ? expected.executes &&
+          // An enqueue has no events, so no one sees a rejection it allows.
+          // `checkQueue` checks that no one can force-execute it either.
+          expected.errors.length === 0
+        : submission.held && !dropped.has(key))
     ) {
       check.fail(`${label}: never executed`);
     }
     if (first !== undefined) {
-      checkResult(check, `${label} execute`, first, expected.errors);
+      checkResult(check, `${label} execute`, first, [
+        ...expected.errors,
+        ...(first.calls > 1
+          ? [...expected.resubmissionErrors, ...LATE_ERRORS]
+          : []),
+      ]);
     }
     if (resubmission !== undefined) {
       checkResult(
@@ -241,8 +264,11 @@ function checkOutcomes(check: Check, run: Run, onchain: Onchain) {
           `${accountID.toLowerCase()}:${credentialID}`,
         ) ?? 0,
     };
+    // A runtime executes again, without the margin, a mutation an earlier
+    // one accepted: one that expired would already be rejected.
+    const margin = run.crashes.length > 0 ? 0 : EXPIRATION_MARGIN;
     for (const [what, at] of Object.entries(expirations)) {
-      if (at !== 0 && at < Number(timestamp) + EXPIRATION_MARGIN) {
+      if (at !== 0 && at < Number(timestamp) + margin) {
         check.fail(
           `${submission.label}: executed at ${timestamp}, but its ${what} expires at ${at}, within the margin`,
         );
@@ -286,6 +312,7 @@ function checkOrder(
   ordering: Plan["typewriter"]["ordering"],
 ) {
   const executed = executedByKey(onchain);
+  const { batches } = onchain;
   const called = run.submissions.flatMap(({ key, via }) =>
     via === "execute" && executed.has(key) ? [key] : [],
   );
@@ -295,10 +322,12 @@ function checkOrder(
   const labels = (keys: readonly string[]) => keys.map(check.label);
 
   if (ordering.order === "fifo") {
+    const order = batches.flat();
+    const first = order.findIndex((key, i) => key !== called[i]);
     check.equal(
-      labels(onchain.batches.flat()),
+      labels(order),
       labels(called),
-      "FIFO execution order",
+      `FIFO execution order${first < 0 ? "" : ` (first out of order: ${trail(run, called[first]!)}; executed in its place: ${trail(run, order[first]!)})`}`,
     );
   } else {
     const rank = (key: string) => {
@@ -313,7 +342,7 @@ function checkOrder(
     // a run of calls can span adjacent batches.
     const runs: string[][] = [];
     let run: string[] = [];
-    for (const batch of onchain.batches) {
+    for (const batch of batches) {
       run.push(...batch);
       const start = runs.flat().length;
       const calls = called.slice(start, start + run.length);
@@ -336,8 +365,13 @@ function checkOrder(
     }
   }
 
-  const forced = onchain.executed.flatMap(({ queueIndex }) =>
-    queueIndex === undefined ? [] : [queueIndex],
+  // Settlements force-execute enqueues in queue order. Someone else's
+  // `forceExecute` comes in whatever order they send it.
+  const forcedByOthers = new Set(onchain.forceExecutions);
+  const forced = onchain.executed.flatMap(({ queueIndex, inclusion }) =>
+    queueIndex === undefined || forcedByOthers.has(inclusion.transactionHash)
+      ? []
+      : [queueIndex],
   );
   check.equal(forced, [...forced].sort(compareBigInt), "force-execution order");
 }
@@ -449,7 +483,6 @@ function checkQueue(
 function checkMutationEvents(check: Check, run: Run, onchain: Onchain) {
   const executed = executedByKey(onchain);
   const events = eventsByKey(run);
-  const dropped = droppedKeys(run);
   const replaced = replacedHashes(run);
   for (const key of events.keys()) {
     if (!check.submissions.has(key)) {
@@ -457,59 +490,197 @@ function checkMutationEvents(check: Check, run: Run, onchain: Onchain) {
     }
   }
 
+  const kinds = lifecycles(run);
+  const incarnation = incarnationOf(
+    run.crashes.map((crash) => crash.mutationEvents),
+  );
+  const indexes = new Map<string, number[]>();
+  for (const [i, event] of run.mutationEvents.entries()) {
+    const key = mutationKey(event);
+    indexes.set(key, [...(indexes.get(key) ?? []), i]);
+  }
+
   for (const submission of run.submissions) {
     const { label, key, via } = submission;
-    let seen = events.get(key) ?? [];
-    // A resubmission shares its key: its events are the second `received`
-    // and the last `rejected`.
-    if (submission.resubmitted) {
-      const second = seen.findIndex(
-        (event, i) =>
-          event.status === "received" &&
-          seen.findIndex((other) => other.status === "received") < i,
+    const seen = events.get(key) ?? [];
+    const at = indexes.get(key) ?? [];
+    const onChain = executed.get(key);
+
+    // Each call of `execute` is received, then refused or accepted. A crash
+    // can interrupt a call before either.
+    const { results } = submission;
+    const calls = results.reduce((sum, { calls }) => sum + calls, 0);
+    const refusals = results.filter(({ error }) => error !== undefined).length;
+    const interrupted = calls - results.length;
+    const count = (kind: Lifecycle) =>
+      at.filter((i) => kinds[i] === kind).length;
+    // An enqueue has no events, whether or not it executes.
+    check.equal(
+      count("received"),
+      via === "enqueue" ? 0 : calls,
+      `${label} received events`,
+    );
+    // A runtime executes again what an earlier one accepted, and that
+    // acceptance can take the place of a call's answer, which then counts as
+    // a drop.
+    if (
+      count("refused") + count("dropped") < refusals ||
+      count("refused") > refusals + interrupted
+    ) {
+      check.fail(
+        `${label}: ${count("refused")} calls refused, want ${refusals}${interrupted > 0 ? ` to ${refusals + interrupted}` : ""}`,
       );
-      const last = seen.findLastIndex((event) => event.status === "rejected");
-      check.equal(
-        [seen[second]?.status, seen[last]?.status],
-        ["received", "rejected"],
-        `${label} resubmission event statuses`,
-      );
-      seen = seen.filter((_, i) => i !== second && i !== last);
     }
 
-    const onChain = executed.get(key);
-    // An enqueue has no events, whether or not it executes.
-    const statuses: MutationStatus[] =
-      via === "enqueue"
-        ? []
-        : onChain !== undefined
-          ? ["received", "accepted", "included", "finalized"]
-          : ["received", "rejected"];
-    // When a settlement reverts in revm, its mutations execute again: each is
+    // In each runtime, a call is received before it is refused or accepted.
+    // A mutation is accepted with no call only when it executes again, and
+    // rejected with no call only when that drops it.
+    let waiting = 0;
+    let accepted = false;
+    // A runtime executes again what an earlier one accepted, with no call,
+    // and that acceptance can come after a call made again was received: the
+    // call's own answer then follows it.
+    let executedAgain = false;
+    for (const [n, i] of at.entries()) {
+      if (n > 0 && incarnation(at[n - 1]!) < incarnation(i)) {
+        waiting = 0;
+        executedAgain = false;
+      }
+      const kind = kinds[i]!;
+      if (kind === "received") waiting++;
+      else if (kind === "accepted" || kind === "refused") {
+        if (waiting > 0) {
+          waiting--;
+          executedAgain ||=
+            kind === "accepted" && incarnation(i) > incarnation(at[0]!);
+        } else if (executedAgain) {
+          executedAgain = false;
+        } else if (kind === "refused" || !accepted) {
+          check.fail(`${label}: ${kind} before it was received`);
+        }
+        accepted ||= kind === "accepted";
+      } else if (!accepted) {
+        // A crash after its row committed loses an acceptance not yet
+        // emitted, so the next runtime's inclusion or drop comes first.
+        if (
+          (submission.held || kind === "dropped") &&
+          incarnation(i) > incarnation(at[0]!)
+        ) {
+          accepted = true;
+          continue;
+        }
+        check.fail(`${label}: ${kind} before it was accepted`);
+      }
+    }
+
+    // What the runtime did with the mutation once it accepted it. When a
+    // settlement reverts in revm, its mutations execute again: each is
     // accepted again, maybe at another index, or dropped. A reorg undoes an
     // inclusion in a block it replaced.
-    const seenStatuses = seen
-      .filter(
-        (event) =>
-          event.status !== "included" ||
-          !replaced.has(event.blockHash.toLowerCase()),
-      )
-      .map((event) => event.status)
-      .filter(
-        (status, i, all) => status !== "accepted" || all[i - 1] !== status,
-      );
+    const life: { kind: Lifecycle; incarnation: number }[] = [];
+    for (const i of at) {
+      const kind = kinds[i]!;
+      const event = run.mutationEvents[i]!;
+      if (kind === "received" || kind === "refused") continue;
+      if (
+        event.status === "included" &&
+        replaced.has(event.blockHash.toLowerCase())
+      ) {
+        continue;
+      }
+      const last = life.at(-1);
+      const crashed = last !== undefined && last.incarnation < incarnation(i);
+      // A runtime that reconciled to a final block before the one that
+      // included the mutation executes it again, until it sees that block.
+      // A final inclusion is always reconciled.
+      if (kind === "accepted" && crashed && last.kind === "included") {
+        while (life.at(-1)?.kind === "included") life.pop();
+      }
+      const before = life.at(-1);
+      // A crash forgets a mutation whose row had not committed, and the call
+      // after it is accepted again.
+      if (kind === "accepted" && before?.kind === "accepted") {
+        before.incarnation = incarnation(i);
+        continue;
+      }
+      // A drop repeats after a crash. A call made again after a runtime
+      // executed the mutation again, and refused, also counts as a drop.
+      if (kind === "dropped" && before?.kind === "dropped") continue;
+      // The next runtime starts over from the last block it had finalized.
+      if (kind === "included" && crashed) {
+        while (
+          life.at(-1)?.kind === "included" ||
+          life.at(-1)?.kind === "finalized"
+        ) {
+          life.pop();
+        }
+      }
+      life.push({ kind, incarnation: incarnation(i) });
+    }
+    // A crash forgets an accepted mutation whose row had not committed.
+    const lost = life.at(-1);
+    if (
+      lost?.kind === "accepted" &&
+      lost.incarnation < run.crashes.length &&
+      !submission.held
+    ) {
+      life.pop();
+    }
+    let statuses = life.map(({ kind }) => kind);
+    // An acceptance that a crash lost, as above, before a drop or an
+    // inclusion.
+    const lostAcceptance = () =>
+      run.crashes.length > 0 &&
+      (statuses[0] === "included" || statuses[0] === "dropped");
+    if (lostAcceptance()) statuses = ["accepted", ...statuses];
+    // A mutation dropped stays dropped, unless a call after a crash finds it gone and is accepted.
+    while (
+      statuses[0] === "accepted" &&
+      statuses[1] === "dropped" &&
+      (statuses.length === 2 || run.crashes.length > 0)
+    ) {
+      statuses = statuses.slice(2);
+    }
+    if (lostAcceptance()) statuses = ["accepted", ...statuses];
     check.equal(
-      onChain === undefined && dropped.has(key)
-        ? seenStatuses.filter((status) => status !== "accepted")
-        : seenStatuses,
       statuses,
-      `${label} mutation event statuses`,
+      onChain === undefined || via === "enqueue"
+        ? []
+        : ["accepted", "included", "finalized"],
+      `${label} mutation event statuses (${at
+        .map((i) => {
+          const event = run.mutationEvents[i]!;
+          return `${kinds[i]}${event.status === "rejected" ? ` with ${errorName(event.error)}` : ""} in runtime ${incarnation(i)}${"blockNumber" in event ? ` at block ${event.blockNumber}` : ""}`;
+        })
+        .join(", ")})`,
+    );
+    check.equal(
+      seen.map(({ name, params, authorization }) => ({
+        name,
+        params,
+        authorization,
+      })),
+      seen.map(() => {
+        const { name, params, authorization } = submission.mutation;
+        return { name, params, authorization };
+      }),
+      `${label} mutation events`,
     );
     if (onChain === undefined) continue;
 
     const lastAccepted = seen.findLast((event) => event.status === "accepted");
     for (const event of seen) {
+      if (event.status === "received" || event.status === "rejected") continue;
       if (event.status === "accepted" && event !== lastAccepted) continue;
+      // After a restart, a mutation executes again at the index that's free
+      // then; its inclusion carries the index it has.
+      if (
+        event.status === "accepted" &&
+        run.crashes.length > 0 &&
+        seen.some(({ status }) => status === "finalized")
+      ) {
+        continue;
+      }
       if (
         event.status === "included" &&
         replaced.has(event.blockHash.toLowerCase())
@@ -553,14 +724,21 @@ function checkBatchEvents(
   }
   // A mutation dropped from a reverted settlement leaves its batch, and a
   // batch it empties is never included.
-  const dropped = droppedKeys(run);
+  const executed = executedByKey(onchain);
+  const dropped = new Set(
+    [...droppedKeys(run)].filter((key) => !executed.has(key)),
+  );
   const replaced = replacedHashes(run);
+  if (run.crashes.length > 0) {
+    checkBatchEventsAcrossCrashes(check, run, onchain, dropped, replaced);
+    return;
+  }
   const accepted = run.batchEvents
     .filter((event) => event.status === "accepted")
     .map(({ id, mutations }) => ({
       id,
       keys: mutations
-        .map((mutation) => mutationKey(mutation.authorization))
+        .map((mutation) => mutationKey(mutation))
         .filter((key) => !dropped.has(key)),
     }))
     .filter(({ keys }) => keys.length > 0);
@@ -583,6 +761,66 @@ function checkBatchEvents(
         .map((event) => event.status),
       ["accepted", "included", "finalized"],
       `batch ${id} event statuses`,
+    );
+  }
+}
+
+/**
+ * A crash forgets the batches whose rows had not committed, and the next
+ * runtime numbers its batches from 0 again. So each batch onchain is included
+ * and finalized, as the batch of the same mutations, by the last runtime that
+ * saw it, and every included batch is a batch onchain.
+ */
+function checkBatchEventsAcrossCrashes(
+  check: Check,
+  run: Run,
+  onchain: Onchain,
+  dropped: Set<string>,
+  replaced: Set<string>,
+) {
+  const incarnation = incarnationOf(
+    run.crashes.map((crash) => crash.batchEvents),
+  );
+  const statuses = new Map<string, { status: string; incarnation: number }[]>();
+  for (const [i, event] of run.batchEvents.entries()) {
+    if (
+      event.status === "included" &&
+      replaced.has(event.mutations[0]!.blockHash!.toLowerCase())
+    ) {
+      continue;
+    }
+    const keys = event.mutations
+      .map((mutation) => mutationKey(mutation))
+      .filter((key) => !dropped.has(key))
+      .join();
+    statuses.set(keys, [
+      ...(statuses.get(keys) ?? []),
+      { status: event.status, incarnation: incarnation(i) },
+    ]);
+  }
+  const batches = new Set(onchain.batches.map((batch) => batch.join()));
+  for (const [keys, seen] of statuses) {
+    if (
+      !batches.has(keys) &&
+      seen.some(({ status }) => status !== "accepted")
+    ) {
+      check.fail(
+        `batch of ${keys.split(",").map(check.label).join(", ")}: ${seen.map(({ status }) => status).join(", ")}, but it is not a batch onchain`,
+      );
+    }
+  }
+  for (const batch of onchain.batches) {
+    const seen = statuses.get(batch.join()) ?? [];
+    const last = seen.at(-1)?.incarnation;
+    check.equal(
+      seen
+        .filter(
+          ({ status, incarnation }) =>
+            incarnation === last && status !== "accepted",
+        )
+        .map(({ status }) => status),
+      ["included", "finalized"],
+      `batch of ${batch.map(check.label).join(", ")} event statuses`,
     );
   }
 }
@@ -616,14 +854,60 @@ function checkBlockEvents(check: Check, run: Run, onchain: Onchain) {
     settledBlocks.set(hash, block);
   }
 
+  const incarnation = incarnationOf(
+    run.crashes.map((crash) => crash.blockEvents),
+  );
+  const indexOf = new Map(run.blockEvents.map((event, i) => [event, i]));
+  /** The statuses of `seen` by each runtime that saw the block, in order. */
+  // A provider behind a reorg can move the watch back onto the fork that the
+  // reorg replaced, so a block can be included and removed more than once
+  // before it settles, once a runtime sees the reorg again.
+  const settledStatuses = (statuses: string[]) => {
+    const settled = [...statuses];
+    while (
+      settled.length > 2 &&
+      settled[0] === "included" &&
+      settled[1] === "removed"
+    ) {
+      settled.splice(0, 2);
+    }
+    return settled;
+  };
+  const byIncarnation = (seen: typeof run.blockEvents) => {
+    const statuses = new Map<number, string[]>();
+    for (const event of seen) {
+      const at = incarnation(indexOf.get(event)!);
+      statuses.set(at, [...(statuses.get(at) ?? []), event.status]);
+    }
+    return [...statuses].map(
+      ([at, statuses]) => [at, settledStatuses(statuses)] as const,
+    );
+  };
+
   for (const [hash, block] of settledBlocks) {
     const seen = byHash.get(hash) ?? [];
     const what = `block ${block.number}`;
+    // A runtime that crashes may not finalize it. The next starts over from
+    // the last block the one before it had finalized.
+    const runtimes = byIncarnation(seen);
     check.equal(
-      seen.map((event) => event.status),
+      runtimes
+        .flatMap(([at, statuses], i) =>
+          i < runtimes.length - 1 &&
+          at < run.crashes.length &&
+          statuses.join() === "included"
+            ? []
+            : statuses,
+        )
+        .slice(-2),
       ["included", "finalized"],
       `${what} event statuses`,
     );
+    for (const [, statuses] of runtimes) {
+      if (!["included", "included,finalized"].includes(statuses.join())) {
+        check.fail(`${what} event statuses: got ${statuses.join(", ")}`);
+      }
+    }
     for (const event of seen) {
       check.equal(
         {
@@ -646,11 +930,16 @@ function checkBlockEvents(check: Check, run: Run, onchain: Onchain) {
       );
       continue;
     }
-    check.equal(
-      seen.map((event) => event.status),
-      ["included", "removed"],
-      `replaced block ${seen[0]!.number} event statuses`,
-    );
+    // A runtime that crashes may not see the reorg.
+    for (const [at, statuses] of byIncarnation(seen)) {
+      check.equal(
+        at < run.crashes.length && statuses.join() === "included"
+          ? ["included", "removed"]
+          : statuses,
+        ["included", "removed"],
+        `replaced block ${seen[0]!.number} event statuses`,
+      );
+    }
   }
 }
 
@@ -718,10 +1007,11 @@ function checkDatabase(
       );
     }
 
+    // Every execution's newest write, and the enqueues' writes.
     const storage = accountStorage(
-      yield* db
-        .run(selectStorageSlots(app.typewriterSchema))
-        .pipe(Effect.orDie),
+      (yield* db
+        .run(selectStorageSlots(app.typewriterSchema, 1n << 62n))
+        .pipe(Effect.orDie)) as { slot: Hex.Hex; value: Hex.Hex }[],
     );
     const stored = new Set(
       Object.keys(storage).map((slot) => slot.toLowerCase()),
@@ -759,10 +1049,6 @@ function checkDatabase(
     const metadata = yield* db
       .run(builder.select().from(app.typewriterSchema.typewriterMetadata))
       .pipe(Effect.orDie);
-    const code = yield* chain.request({
-      method: "eth_getCode",
-      params: [app.address, "latest"],
-    });
     check.equal(
       metadata,
       [
@@ -770,7 +1056,6 @@ function checkDatabase(
           schema_version: TYPEWRITER_SCHEMA_VERSION,
           address: app.address,
           chain_id: app.chainId,
-          code_hash: Hash.keccak256(code),
           creation_code_hash: creationCodeHash(app.bytecode),
         },
       ],
@@ -855,12 +1140,22 @@ function checkRuntimeState(
     );
     check.equal(
       // biome-ignore lint/complexity/useLiteralKeys: generic storage layouts expose root variables through an index signature.
-      yield* Effect.promise(async () => chainStorage["executionIndex"]),
-      BigInt(onchain.executed.length),
-      "executionIndex on Anvil",
+      yield* Effect.promise(async () => chainStorage["executionHash"]),
+      onchain.executionHash,
+      "executionHash on Anvil",
     );
   });
 }
+
+/**
+ * What a call made again after a crash can get: the time the runtime was
+ * down brought its expiration within the margin, or past it.
+ */
+const LATE_ERRORS = [
+  "MutationExpiresTooSoonError",
+  "AuthorizationExpired",
+  "CredentialExpired",
+];
 
 /** The execution indexes of the force-executed enqueues. */
 function forceExecuted(onchain: Onchain): Set<bigint> {
@@ -880,22 +1175,35 @@ function executedByKey(onchain: Onchain): Map<string, Executed> {
  * executed again after a settlement reverted.
  */
 function droppedKeys(run: Run): Set<string> {
-  const accepted = new Set<string>();
-  const dropped = new Set<string>();
-  for (const event of run.mutationEvents) {
-    const key = mutationKey(event.authorization);
-    if (event.status === "accepted") accepted.add(key);
-    if (
-      event.status === "rejected" &&
-      accepted.has(key) &&
-      (errorName(event.error) === "AuthorizationExpired" ||
-        errorName(event.error) === "CredentialExpired" ||
-        errorName(event.error) === "MutationExpiresTooSoonError")
-    ) {
-      dropped.add(key);
-    }
-  }
-  return dropped;
+  const kinds = lifecycles(run);
+  return new Set(
+    run.mutationEvents.flatMap((event, i) =>
+      kinds[i] === "dropped" ? [mutationKey(event)] : [],
+    ),
+  );
+}
+
+/** A submission's label and mutation events, each with its runtime, for failure messages. */
+function trail(run: Run, key: string): string {
+  const kinds = lifecycles(run);
+  const incarnation = incarnationOf(
+    run.crashes.map((crash) => crash.mutationEvents),
+  );
+  const events = run.mutationEvents.flatMap((event, i) =>
+    mutationKey(event) === key
+      ? [
+          `${kinds[i]}${event.status === "rejected" ? ` with ${errorName(event.error)}` : ""} in runtime ${incarnation(i)}${"blockNumber" in event ? ` at block ${event.blockNumber}` : ""}`,
+        ]
+      : [],
+  );
+  const label =
+    run.submissions.find((submission) => submission.key === key)?.label ?? key;
+  return `${label}: ${events.join(", ")}`;
+}
+
+/** Which runtime emitted event `i`, given the count of events at each crash. */
+function incarnationOf(crashes: number[]) {
+  return (i: number) => crashes.filter((at) => at <= i).length;
 }
 
 function eventsByKey(
@@ -903,7 +1211,7 @@ function eventsByKey(
 ): Map<string, MutationEvent<AssessmentMutations>[]> {
   const events = new Map<string, MutationEvent<AssessmentMutations>[]>();
   for (const event of run.mutationEvents) {
-    const key = mutationKey(event.authorization);
+    const key = mutationKey(event);
     events.set(key, [...(events.get(key) ?? []), event]);
   }
   return events;

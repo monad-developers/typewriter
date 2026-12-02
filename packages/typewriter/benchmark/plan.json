@@ -28,7 +28,10 @@
   },
   "typewriter": {
     "blockPollingIntervalMs": 200,
-    "ordering": { "order": "fifo" }
+    "ordering": { "order": "fifo" },
+    "crashes": 0,
+    "crashIntervalMs": 1000,
+    "downtimesMs": [[0, 1]]
   },
   "transports": [
     {

@@ -187,13 +187,6 @@ export const TYPEWRITER_ABI = [
   },
   {
     type: "function",
-    name: "executionIndex",
-    inputs: [],
-    outputs: [{ name: "", type: "uint256" }],
-    stateMutability: "view",
-  },
-  {
-    type: "function",
     name: "executionHash",
     inputs: [],
     outputs: [{ name: "", type: "bytes32" }],
@@ -272,6 +265,18 @@ export const TYPEWRITER_ABI = [
       { name: "authorizationData", type: "bytes", indexed: false },
       { name: "enqueuedTimestamp", type: "uint40", indexed: false },
     ],
+    anonymous: false,
+  },
+  {
+    type: "event",
+    name: "ForceExecuted",
+    inputs: [{ name: "index", type: "uint256", indexed: false }],
+    anonymous: false,
+  },
+  {
+    type: "event",
+    name: "Settled",
+    inputs: [{ name: "executionHash", type: "bytes32", indexed: false }],
     anonymous: false,
   },
 ] as const satisfies Abi;

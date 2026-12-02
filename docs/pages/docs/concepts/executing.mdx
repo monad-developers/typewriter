@@ -1,10 +1,10 @@
-# Executing mutations [Run mutations on your server and follow them to the chain]
+# Executing mutations [Accept mutations and follow them to the chain]
 
-On your server, pass each signed mutation your clients send to `typewriter.execute()`. The call resolves once Typewriter accepts the mutation, usually within milliseconds, and throws if Typewriter rejects it.
+Pass each signed mutation your clients send to `typewriter.execute()`. The call resolves once Typewriter accepts the mutation, usually within milliseconds, and throws if Typewriter rejects it.
 
 ## Start Typewriter
 
-When your server starts, call `createTypewriter` with your contract and config. It returns `typewriter`, the object you call `execute()` on.
+At startup, call `createTypewriter` with your contract and config. It returns `typewriter`, the object you call `execute()` on.
 
 ```ts [src/index.ts]
 import { createTypewriter } from "typewriter";
@@ -37,7 +37,10 @@ When `execute()` resolves, the mutation is accepted: its effects are already vis
 | `MutationRevertedError` | The mutation reverted. Its `errorName` and `args` hold the Solidity error, such as `InsufficientBalance` from your code, or `InvalidSignature`, `PermissionDenied`, or `InvalidNonce` from the [account checks](/docs/concepts/accounts/overview#what-typewriter-checks). |
 | `InvalidMutationError` | The mutation's fields or the signature don't match the mutation's shape. |
 | `UnknownMutationError` | No mutation has that name. |
+| `MutationHaltedError` | The mutation stopped without reverting, such as on an invalid opcode. |
 | `MutationExpiresTooSoonError` | The signature or credential expires less than a minute after the chain's latest block. |
+| `MutationTooLargeError` | The mutation needs more gas than one transaction allows; see [chain integration](/docs/production/chain-integration#submitted-transactions). |
+| `TypewriterStoppedError` | Typewriter stopped before it could answer; see [restarts](/docs/production/deployment#restarts). |
 
 ```ts
 import { MutationRevertedError } from "typewriter";
@@ -64,7 +67,12 @@ After it's passed to `execute()`, a mutation moves through these statuses:
 
 A mutation Typewriter can't accept is **rejected** instead, and never goes onchain.
 
-A mutation that is included but not yet finalized can move back to accepted if the chain reorganizes, and then lands again. See [reorgs](/docs/production/chain-integration#reorgs).
+Two changes can happen before a mutation is finalized:
+
+- **included → accepted.** A [reorg](/docs/production/chain-integration#reorgs) removed its block. It lands again with the same result.
+- **accepted → rejected.** Its settlement didn't land, and when Typewriter executed it again after a [restart](/docs/production/deployment#restarts), it failed, for example because its authorization had expired. It never goes onchain.
+
+Only `finalized` is permanent.
 
 To follow a mutation through its statuses, use [live updates](/docs/concepts/querying/live-updates) or the [mutation history](/docs/concepts/querying/mutation-history).
 

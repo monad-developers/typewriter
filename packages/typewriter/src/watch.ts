@@ -9,6 +9,7 @@ const CATCH_UP_CONCURRENCY = 25;
 export type LocalLog = {
   topics: [] | [signature: Hex.Hex, ...args: Hex.Hex[]];
   data: Hex.Hex;
+  transactionHash: Hex.Hex;
 };
 
 export type LocalBlock = {
@@ -34,14 +35,18 @@ export type WatchMessage =
   | { _tag: "Fetched"; block: FetchedBlock }
   | { _tag: "Added"; block: LocalBlock }
   | { _tag: "Removed"; block: LocalBlock }
-  | { _tag: "Finalized"; block: { number: bigint; hash: Hex.Hex } };
+  | {
+      _tag: "Finalized";
+      block: { number: bigint; hash: Hex.Hex; timestamp: bigint };
+    };
 
 export type WatchConfig = {
   /** The last block the caller has seen. The watch emits each block after it. */
   fromBlock: { number: bigint; hash: Hex.Hex };
   pollIntervalMs: number;
   bufferSize: number;
-  logFilter: { address: Hex.Hex; selector: Hex.Hex };
+  /** Each block's logs from `address` with any of `selectors` as their first topic. */
+  logFilter: { address: Hex.Hex; selectors: Hex.Hex[] };
 };
 
 /** The chain reorged deeper than the blocks the watch keeps. */
@@ -75,7 +80,7 @@ export function watchChain(
     (queue) =>
       Effect.gen(function* () {
         const rpc = yield* Rpc;
-        const { address, selector } = config.logFilter;
+        const { address, selectors } = config.logFilter;
         const pollInterval = Schedule.spaced(
           Duration.millis(config.pollIntervalMs),
         );
@@ -97,11 +102,15 @@ export function watchChain(
           Effect.gen(function* () {
             const logs = yield* rpc.request({
               method: "eth_getLogs",
-              params: [{ blockHash: block.hash, address, topics: [selector] }],
+              params: [{ blockHash: block.hash, address, topics: [selectors] }],
             });
             const localBlock: LocalBlock = {
               ...block,
-              logs: logs.map((log) => ({ topics: log.topics, data: log.data })),
+              logs: logs.map((log) => ({
+                topics: log.topics,
+                data: log.data,
+                transactionHash: log.transactionHash!,
+              })),
             };
             return localBlock;
           });
@@ -154,11 +163,16 @@ export function watchChain(
             // `chain` holds every block from `root` up, so it's found by height.
             const index = Number(finalized.number - root.number) - 1;
             if (chain[index]?.hash !== finalized.hash) return;
-            root = chain[index]!;
+            const block = chain[index]!;
+            root = block;
             chain = chain.slice(index + 1);
             yield* Queue.offer(queue, {
               _tag: "Finalized",
-              block: { number: root.number, hash: root.hash },
+              block: {
+                number: block.number,
+                hash: block.hash,
+                timestamp: block.timestamp,
+              },
             });
           });
 

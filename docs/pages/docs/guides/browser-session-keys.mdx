@@ -76,8 +76,10 @@ Don't give the session key permission for `AddCredential` or `RemoveCredential`.
 IndexedDB stores a `CryptoKeyPair` with the [structured clone algorithm](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Structured_clone_algorithm), so a non-extractable key stays non-extractable and usable after a reload. Store it under `manifest.deployment`, so a key made for one deployment is never used with another.
 
 ```ts [lib/session-store.ts]
+import type { Hex } from "ox";
+
 type Session = {
-  accountID: Hex;
+  accountID: Hex.Hex;
   credentialID: bigint;
   expiration: number;
   keyPair: CryptoKeyPair;
@@ -133,6 +135,7 @@ When the user comes back, load the session. If there isn't one, or it has expire
 Then pick a random 192-bit nonce lane with [`Crypto.getRandomValues()`](https://developer.mozilla.org/en-US/docs/Web/API/Crypto/getRandomValues). A new lane starts at sequence `0`, so the app never has to look up where the last session left off.
 
 ```ts
+import { Hex } from "ox";
 import { packNonce } from "typewriter/client";
 
 const session = await loadSession(manifest.deployment);
@@ -140,7 +143,7 @@ if (session === null || session.expiration <= Date.now() / 1000) {
   // start again from step 1
 }
 
-const lane = BigInt(bytesToHex(crypto.getRandomValues(new Uint8Array(24))));
+const lane = BigInt(Hex.fromBytes(crypto.getRandomValues(new Uint8Array(24))));
 let nonce = packNonce(lane, 0n);
 ```
 

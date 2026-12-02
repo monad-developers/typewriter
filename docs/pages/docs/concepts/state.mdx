@@ -1,6 +1,6 @@
 # State [Define application state]
 
-You define application state in your contract, in Solidity. It lives onchain, where that definition serves as the ground truth, and Typewriter keeps a copy on your server.
+You define application state in your contract, in Solidity. It lives onchain, where that definition serves as the ground truth, and Typewriter keeps a copy.
 
 ## Define state
 
@@ -35,7 +35,7 @@ contract Token is Typewriter {
 
 ## Supported types
 
-Fields can use most Solidity types, nested in any combination. Each one has a matching TypeScript type when you read the state on the server.
+Fields can use most Solidity types, nested in any combination. Each one has a matching TypeScript type when you read the state from Typewriter.
 
 | Solidity | TypeScript |
 | --- | --- |
@@ -64,7 +64,7 @@ Typewriter keeps its account registry outside your struct, in an `accounts` mapp
 
 ## Read state
 
-The server's copy of `state` is available as `typewriter.state`, typed from the struct above.
+Typewriter's copy of `state` is available as `typewriter.state`, typed from the struct above.
 
 ```ts
 typewriter.state.totalSupply;

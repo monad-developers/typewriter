@@ -1,6 +1,6 @@
 import { Deferred, Effect, Schedule, type Scope, Stream } from "effect";
 import { ChildProcess, type ChildProcessSpawner } from "effect/process";
-import { Hex } from "ox";
+import { Hash, Hex } from "ox";
 import {
   makeHttpTransport,
   type RpcRequest,
@@ -38,6 +38,7 @@ export type Chain = {
   read: <request extends RpcRequest>(
     request: request,
     asOfMs: number,
+    node?: NodeBehavior,
   ) => Effect.Effect<RpcResult<request["method"]> | undefined>;
   /** The first block of the canonical chain in which a transaction zeroed `slot` of `address`. */
   clearedAt: (
@@ -71,8 +72,19 @@ type Receipt = {
   logs: { address: Hex.Hex; topics: Hex.Hex[] }[];
 };
 
+/** How a node answers what its view of the chain doesn't settle. */
+export type NodeBehavior = {
+  /**
+   * A log range past the node's head: it fails, as most nodes do, or it
+   * answers up to its head, so the logs of the blocks it lacks are missing.
+   */
+  rangePastHead: "error" | "clamp";
+};
+
 type LogFilter = {
   blockHash?: Hex.Hex;
+  fromBlock?: Hex.Hex;
+  toBlock?: Hex.Hex;
   address?: Hex.Hex | Hex.Hex[];
   topics?: (Hex.Hex | Hex.Hex[] | null)[];
 };
@@ -234,7 +246,11 @@ export function makeChain(
       }
     };
 
-    const read = ((request: RpcRequest, asOfMs: number) =>
+    const read = ((
+      request: RpcRequest,
+      asOfMs: number,
+      node: NodeBehavior = { rangePastHead: "error" },
+    ) =>
       lock(
         Effect.gen(function* () {
           const { hash: head, highest: highestSeen } = headAt(asOfMs);
@@ -264,6 +280,21 @@ export function makeChain(
           const params = (request.params ?? []) as unknown[];
 
           switch (request.method) {
+            // A node that has a transaction, or its nonce used, answers so.
+            case "eth_sendRawTransaction":
+              return yield* transport.request(request).pipe(
+                retry,
+                Effect.catchIf(
+                  (error) =>
+                    error instanceof RpcResponseError &&
+                    /already imported|nonce too low/.test(
+                      String(error.error.message),
+                    ),
+                  () =>
+                    Effect.succeed(Hash.keccak256((params as [Hex.Hex])[0])),
+                ),
+                Effect.orDie,
+              );
             case "eth_blockNumber":
               return Hex.fromNumber(blocks.get(head)!.number);
             case "eth_getBlockByNumber": {
@@ -287,7 +318,9 @@ export function makeChain(
             }
             case "eth_getLogs": {
               const [filter] = params as [LogFilter];
-              if (filter.blockHash === undefined) return yield* send(request);
+              if (filter.blockHash === undefined) {
+                return yield* logRange(filter, head, node);
+              }
               if (!seen(filter.blockHash)) return undefined;
               const orphan = orphans.get(filter.blockHash);
               if (orphan === undefined)
@@ -295,6 +328,30 @@ export function makeChain(
               return orphan.receipts
                 .flatMap(({ logs }) => logs)
                 .filter((log) => matches(filter, log));
+            }
+            // A node knows a transaction once it has a block with it.
+            case "eth_getTransactionByHash": {
+              const [hash] = params as [Hex.Hex];
+              const transaction = (yield* send(request)) as {
+                blockHash: Hex.Hex | null;
+              } | null;
+              if (transaction === null || transaction.blockHash === null) {
+                return transaction;
+              }
+              if (seen(transaction.blockHash)) return transaction;
+              const blockHash = orphanedIn.get(hash)?.find(seen);
+              if (blockHash === undefined) return null;
+              const { block } = orphans.get(blockHash)!;
+              return {
+                ...transaction,
+                blockHash,
+                blockNumber: block.number,
+                transactionIndex: Hex.fromNumber(
+                  block.transactions.findIndex(
+                    (transaction) => transaction.hash === hash,
+                  ),
+                ),
+              };
             }
             case "eth_getTransactionReceipt": {
               const [hash] = params as [Hex.Hex];
@@ -331,16 +388,90 @@ export function makeChain(
                     ? block.blockHash
                     : undefined
                   : hashAt(head, Number(block.blockNumber));
-          // Anvil keeps no state for a block that a reorg replaced.
-          if (hash === undefined || orphans.has(hash)) return undefined;
-          const at = [...params];
-          at[index] = { blockHash: hash };
+          if (hash === undefined) return undefined;
+          // Anvil keeps no state for a block that a reorg replaced. A node
+          // answers a tag or a number at a block of its own, so one on an old
+          // fork answers at the newest block that fork shares with Anvil's.
+          // By hash, it has no such block to answer at.
+          let at = hash;
+          if (typeof block === "string" || "blockNumber" in block) {
+            while (orphans.has(at)) at = blocks.get(at)!.parentHash;
+          } else if (orphans.has(at)) return undefined;
+          const answered = [...params];
+          answered[index] = { blockHash: at };
           return yield* sendCached(pinned, {
             ...request,
-            params: at,
+            params: answered,
           } as RpcRequest);
         }),
       )) as Chain["read"];
+
+    /**
+     * The logs of a range of blocks on the chain that ends at `head`, as a
+     * node with that head answers.
+     */
+    const logRange = (
+      filter: LogFilter,
+      head: Hex.Hex,
+      node: NodeBehavior,
+    ): Effect.Effect<unknown[] | undefined> =>
+      Effect.gen(function* () {
+        const { fromBlock, toBlock } = filter;
+        if (!fromBlock?.startsWith("0x") || !toBlock?.startsWith("0x")) {
+          return (yield* send({
+            method: "eth_getLogs",
+            params: [filter],
+          } as RpcRequest)) as unknown[];
+        }
+        const headNumber = blocks.get(head)!.number;
+        const from = Number(fromBlock);
+        let to = Number(toBlock);
+        if (to > headNumber) {
+          if (node.rangePastHead === "error") return undefined;
+          to = headNumber;
+        }
+        if (from > to) return [];
+        type Log = {
+          blockHash: Hex.Hex;
+          blockNumber: Hex.Hex;
+          logIndex: Hex.Hex;
+        };
+        // Anvil has the canonical blocks; a node on another fork has some
+        // that a reorg replaced.
+        const tip = Math.min(to, canonical.length - 1);
+        const logs =
+          from > tip
+            ? []
+            : (
+                (yield* send({
+                  method: "eth_getLogs",
+                  params: [
+                    {
+                      ...filter,
+                      fromBlock: Hex.fromNumber(from),
+                      toBlock: Hex.fromNumber(tip),
+                    },
+                  ],
+                } as RpcRequest)) as Log[]
+              ).filter(
+                (log) =>
+                  hashAt(head, Number(log.blockNumber)) === log.blockHash,
+              );
+        for (let number = from; number <= to; number++) {
+          const orphan = orphans.get(hashAt(head, number)!);
+          if (orphan === undefined) continue;
+          logs.push(
+            ...(orphan.receipts
+              .flatMap(({ logs }) => logs)
+              .filter((log) => matches(filter, log)) as unknown as Log[]),
+          );
+        }
+        return logs.sort(
+          (a, b) =>
+            Number(a.blockNumber) - Number(b.blockNumber) ||
+            Number(a.logIndex) - Number(b.logIndex),
+        );
+      });
 
     /** By block hash, then transaction hash, lowercase. */
     const stateDiffs = new Map<string, StateDiff>();

@@ -32,7 +32,18 @@ export type Db = {
       DbError
     >;
   };
-  lock: DbTransport["lock"];
+  /**
+   * Waits for the advisory lock `key`, and holds it until the scope closes.
+   * `db` runs on the session that holds it, and none of its writes commit
+   * once the lock is lost; `lost` fails then.
+   */
+  lock: (
+    key: bigint,
+  ) => Effect.Effect<
+    { db: Db; lost: Effect.Effect<never, DbError> },
+    DbError,
+    Scope.Scope
+  >;
 };
 
 export class Database extends Context.Service<Database, Db>()(
@@ -73,7 +84,14 @@ export function makeDbClient(transport: DbTransport): Db {
     );
   };
 
-  return { run: run as Db["run"], lock: transport.lock };
+  return {
+    run: run as Db["run"],
+    lock: (key) =>
+      Effect.map(transport.lock(key), ({ run, lost }) => ({
+        db: makeDbClient({ run, lock: transport.lock }),
+        lost,
+      })),
+  };
 }
 
 export function makeDb(

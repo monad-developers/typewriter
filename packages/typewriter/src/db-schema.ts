@@ -39,7 +39,7 @@ const authorizationColumns = () => ({
   authorization_signature: text().$type<Hex.Hex>().notNull(),
 });
 
-export const TYPEWRITER_SCHEMA_VERSION = 2;
+export const TYPEWRITER_SCHEMA_VERSION = 3;
 
 export function createMutationSchema<
   const mutationsConfig extends MutationsConfig,
@@ -71,6 +71,11 @@ export function createMutationSchema<
 export function createTypewriterSchema(schemaName: string) {
   const dbSchema = pgSchema(schemaName);
   return {
+    /**
+     * Each execution's writes, by its execution index. An enqueue's writes,
+     * which the runtime replays once its block is final and no rewind undoes,
+     * are at execution index -1, so any execution's write to the slot wins.
+     */
     storageSlots: dbSchema.table(
       "storage_slots",
       {
@@ -84,6 +89,30 @@ export function createTypewriterSchema(schemaName: string) {
     keccakPreimages: dbSchema.table("keccak_preimages", {
       preimage: char({ length: 130 }).$type<Hex.Hex>().notNull().primaryKey(),
     }),
+    /**
+     * The calldata of every settlement that isn't final. A row commits with
+     * its executions' rows, before its transaction is sent. A new process
+     * executes again each mutation in it that isn't onchain.
+     */
+    settlements: dbSchema.table("settlements", {
+      /** The execution index of its first execution. */
+      from_execution_index: bigint({ mode: "bigint" }).notNull().primaryKey(),
+      batch_id: integer(),
+      calldata: text().$type<Hex.Hex>().notNull(),
+    }),
+    /**
+     * One row: a final block, and the contract's `executionIndex` at it. The
+     * storage before that execution index is the contract's storage at that
+     * block, and every settlement from it on is in `settlements`. A new
+     * process starts there.
+     */
+    checkpoint: dbSchema.table("checkpoint", {
+      block_number: bigint({ mode: "bigint" }).notNull(),
+      block_hash: bytes32().notNull(),
+      execution_index: bigint({ mode: "bigint" }).notNull(),
+      /** The id of the next batch, so ids don't repeat after a restart. */
+      next_batch_id: integer().notNull(),
+    }),
     // Never rename this table or `schema_version`: every version reads them
     // to find which migrations to run.
     typewriterMetadata: dbSchema.table("typewriter_metadata", {
@@ -92,8 +121,6 @@ export function createTypewriterSchema(schemaName: string) {
         .$defaultFn(() => TYPEWRITER_SCHEMA_VERSION),
       address: char({ length: 42 }).$type<Hex.Hex>().notNull(),
       chain_id: bigint({ mode: "number" }).notNull(),
-      /** keccak256 of the runtime bytecode at `address`. */
-      code_hash: bytes32().notNull(),
       /**
        * keccak256 of the compiled creation bytecode, without its trailing
        * solc metadata, which a later start must match.

@@ -4,7 +4,6 @@ import type { PgTable } from "drizzle-orm/pg-core/table";
 import { Data, Effect } from "effect";
 import { type Address, Hash, Hex } from "ox";
 import type { Db } from "./db";
-import { selectMaxExecutionIndex } from "./db-query";
 import {
   type createTypewriterSchema,
   TYPEWRITER_SCHEMA_VERSION,
@@ -62,8 +61,6 @@ export function dropSchema(
 export type DeploymentMetadata = {
   address: Address.Address;
   chainId: number;
-  /** keccak256 of the runtime bytecode at `address`. */
-  codeHash: Hex.Hex;
   /** See `creationCodeHash`. */
   creationCodeHash: Hex.Hex;
 };
@@ -105,107 +102,50 @@ export function readMetadata(
     return {
       address: row!.address,
       chainId: row!.chain_id,
-      codeHash: row!.code_hash,
       creationCodeHash: row!.creation_code_hash,
     };
   });
 }
 
 /**
- * Create the deployment schema, or migrate and check an existing one.
+ * Creates the deployment's schema: its tables, its metadata, and its first
+ * checkpoint at `block`, a final block before the contract exists, so the
+ * runtime watches the chain from there. One transaction, so a schema either
+ * has all of them or none.
  *
- * @dev The caller must hold `db.lock(deploymentLockKey(...))`.
- * @param schemaName - The Postgres schema that both table groups were built with.
- * @param deployment - The deployment, with the keccak256 of its runtime
- * bytecode and the `creationCodeHash` of its compiled creation bytecode.
- * @param chainExecutionIndex - `executionIndex()` of the contract at the
- * startup block, read after the lock is held.
+ * @dev The caller must hold `db.lock(deploymentLockKey(schemaName))`.
  */
-export function migrate(
+export function createSchema(
   db: Db,
   schemaName: string,
   typewriterSchema: TypewriterSchema,
   mutationSchema: Record<string, PgTable>,
-  deployment: {
-    chainId: number;
-    address: Address.Address;
-    codeHash: Hex.Hex;
-    creationCodeHash: Hex.Hex;
-  },
-  executionIndex: bigint,
+  deployment: DeploymentMetadata,
+  block: { number: bigint; hash: Hex.Hex },
 ): Effect.Effect<void, MigrationError | DbError> {
   return Effect.gen(function* () {
-    const { typewriterMetadata: _, ...rest } = typewriterSchema;
     const createStatements = yield* createTablesStatements({
-      ...rest,
+      ...typewriterSchema,
       ...mutationSchema,
     });
-    const metadata = {
-      address: deployment.address.toLowerCase() as Hex.Hex,
-      chain_id: deployment.chainId,
-      code_hash: deployment.codeHash.toLowerCase() as Hex.Hex,
-      creation_code_hash: deployment.creationCodeHash.toLowerCase() as Hex.Hex,
-    };
-
-    const { typewriterMetadata } = typewriterSchema;
-    const [, , [row]] = yield* db.run([
+    const { typewriterMetadata, checkpoint } = typewriterSchema;
+    yield* db.run([
       builder.execute(
         sql`CREATE SCHEMA IF NOT EXISTS ${sql.identifier(schemaName)}`,
       ),
-      builder.execute(sql`
-CREATE TABLE IF NOT EXISTS ${sql.identifier(schemaName)}.typewriter_metadata (
-  schema_version integer NOT NULL,
-  address char(42) NOT NULL,
-  chain_id bigint NOT NULL,
-  code_hash char(66) NOT NULL,
-  creation_code_hash char(66) NOT NULL
-)
-  `),
-      builder
-        .select({ schema_version: typewriterMetadata.schema_version })
-        .from(typewriterMetadata),
+      ...createStatements.map((statement) => builder.execute(statement)),
+      builder.insert(typewriterMetadata).values({
+        address: deployment.address.toLowerCase() as Hex.Hex,
+        chain_id: deployment.chainId,
+        creation_code_hash:
+          deployment.creationCodeHash.toLowerCase() as Hex.Hex,
+      }),
+      builder.insert(checkpoint).values({
+        block_number: block.number,
+        block_hash: block.hash,
+        execution_index: 0n,
+        next_batch_id: 0,
+      }),
     ]);
-    const version = row?.schema_version;
-
-    // `resolveDeployment` read the recorded deployment under the same lock,
-    // which fails for another schema version, checked it against the config
-    // and the compiled contract, and resolved `deployment` from it.
-
-    // TODO(kyle) check that execution indexes start at 0 and have no gaps.
-    // A new schema has no mutation tables yet, so nothing has executed.
-    const [{ max = null } = {}] =
-      version === undefined
-        ? []
-        : yield* db.run(selectMaxExecutionIndex(mutationSchema));
-    const nextExecutionIndex = max === null ? 0n : max + 1n;
-
-    // TODO(kyle) check the length of the force-inclusion queue in storage
-    // against the queue onchain at the startup block, as well as the
-    // execution index. A missing or extra entry shifts every later
-    // enqueued mutation, so `execute` runs a different queued mutation
-    // onchain than the one revm accepted.
-    if (nextExecutionIndex < executionIndex) {
-      // TODO(kyle) catch up from calldata and `ForceInclusionQueued` logs
-      // instead of failing.
-      return yield* new MigrationError({
-        message: `Schema ${schemaName} is behind the chain: next=${nextExecutionIndex} onchain=${executionIndex}`,
-      });
-    }
-
-    // TODO(kyle) UNDECIDED, decide with the simulation tests:
-    // - Rows with an index at or above `chainExecutionIndex` are not
-    //   onchain at the startup block: send them again, or drop them.
-    // - Rows below it are onchain at the startup block, but not final.
-    // - Whether the runtime replays all unfinalized rows from finalized
-    //   storage, so a reorg uses the same path.
-    // - How far back to scan `ForceInclusionQueued` logs (a stored
-    //   checkpoint, or a contract getter for the queue).
-
-    if (version === undefined) {
-      yield* db.run([
-        ...createStatements.map((statement) => builder.execute(statement)),
-        builder.insert(typewriterMetadata).values(metadata),
-      ]);
-    }
   });
 }

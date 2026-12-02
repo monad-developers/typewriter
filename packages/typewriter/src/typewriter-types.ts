@@ -194,9 +194,10 @@ export type SettlementBase = {
 type Transmission = {
   raw: Hex.Hex;
   hash: Hex.Hex;
-  /** The block numbers when it was last and first broadcast. */
+  /** Whether its row has committed, so it can be broadcast. */
+  committed: boolean;
+  /** The block number when it was last broadcast. */
   sentAt: bigint;
-  firstSentAt: bigint;
 };
 
 export type SentSettlement = SettlementBase & Transmission & { status: "sent" };

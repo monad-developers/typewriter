@@ -1,9 +1,13 @@
 import { Effect } from "effect";
 import { AbiFunction, AbiParameters, Hash, Hex } from "ox";
-import { decodeEventLog } from "viem";
+import { decodeEventLog, getAbiItem, toEventSelector } from "viem";
 import type { DeployedTypewriterApp } from "../src/config";
 import { decodeAuthorizationCalldata } from "../src/encoding";
-import { EXPIRATION_MARGIN, TYPEWRITER_ABI } from "../src/typewriter-constants";
+import {
+  BUILTIN_MUTATIONS,
+  EXPIRATION_MARGIN,
+  TYPEWRITER_ABI,
+} from "../src/typewriter-constants";
 import type { Inclusion } from "../src/typewriter-types";
 import type { Chain } from "./chain";
 import { mutationKey, type Submission } from "./run";
@@ -47,6 +51,8 @@ export type Onchain = {
   blockHashes: Map<bigint, Hex.Hex>;
   /** The contract's `executionHash` after the last settlement. */
   executionHash: Hex.Hex;
+  /** The `forceExecute` transactions that executed, which others sent. */
+  forceExecutions: Hex.Hex[];
 };
 
 /** `_accumulate` in Typewriter.sol. */
@@ -70,6 +76,9 @@ function accumulate(
 }
 
 const EXECUTE = AbiFunction.fromAbi(TYPEWRITER_ABI, "execute");
+const FORCE_EXECUTED = toEventSelector(
+  getAbiItem({ abi: TYPEWRITER_ABI, name: "ForceExecuted" }),
+);
 
 type Transaction = {
   hash: Hex.Hex;
@@ -110,6 +119,7 @@ export function readOnchain({
       queueIndexes: new Map(),
       blockHashes: new Map(),
       executionHash: `0x${"0".repeat(64)}`,
+      forceExecutions: [],
     };
     const keyByQueueIndex = new Map<bigint, string>();
     const queuedByIndex = new Map<
@@ -132,12 +142,51 @@ export function readOnchain({
           params: [transaction.hash],
         }))!;
 
+        const inclusion: Inclusion = {
+          blockNumber: BigInt(number),
+          blockHash: block.hash!,
+          blockTimestamp: BigInt(block.timestamp),
+          transactionHash: transaction.hash,
+          transactionIndex: Number(transaction.transactionIndex),
+        };
+
         if (transaction.from.toLowerCase() !== relayer) {
           for (const log of receipt.logs) {
+            const topics = log.topics as [Hex.Hex, ...Hex.Hex[]];
+            if (topics[0] === FORCE_EXECUTED) {
+              // A `forceExecute` the client sent, at its block's timestamp.
+              const { args } = decodeEventLog({
+                abi: TYPEWRITER_ABI,
+                eventName: "ForceExecuted",
+                topics,
+                data: log.data,
+                strict: true,
+              });
+              const queued = queuedByIndex.get(args.index)!;
+              onchain.executionHash = accumulate(
+                onchain.executionHash,
+                queued.mutation,
+                queued.mutationData,
+                queued.authorizationData,
+              );
+              onchain.executed.push({
+                key:
+                  keyByQueueIndex.get(args.index) ??
+                  `unknown queue index ${args.index}`,
+                executionIndex: BigInt(onchain.executed.length),
+                inclusion,
+                timestamp: inclusion.blockTimestamp,
+                batch: undefined,
+                queueIndex: args.index,
+              });
+              onchain.forceExecutions.push(transaction.hash);
+
+              continue;
+            }
             const { args } = decodeEventLog({
               abi: TYPEWRITER_ABI,
               eventName: "ForceInclusionQueued",
-              topics: log.topics as [Hex.Hex, ...Hex.Hex[]],
+              topics,
               data: log.data,
               strict: true,
             });
@@ -152,19 +201,13 @@ export function readOnchain({
           continue;
         }
 
-        const inclusion: Inclusion = {
-          blockNumber: BigInt(number),
-          blockHash: block.hash!,
-          blockTimestamp: BigInt(block.timestamp),
-          transactionHash: transaction.hash,
-          transactionIndex: Number(transaction.transactionIndex),
-        };
         const [fromExecutionHash, pinnedTimestamp, batch, forceExecuteIndexes] =
           AbiFunction.decodeData(EXECUTE, transaction.input);
         const settlement: Settlement = {
           ...inclusion,
           reverted: receipt.status !== "0x1",
           mismatched: fromExecutionHash !== onchain.executionHash,
+
           executionIndexes: [],
           late:
             BigInt(pinnedTimestamp) > inclusion.blockTimestamp ||
@@ -198,9 +241,13 @@ export function readOnchain({
               batch.mutationData[i]!,
               authorizationData,
             );
-            const key = mutationKey(
-              decodeAuthorizationCalldata(authorizationData),
-            );
+            const key = mutationKey({
+              name:
+                batch.mutations[i] === BUILTIN_MUTATIONS.CreateAccount.id
+                  ? "CreateAccount"
+                  : "",
+              authorization: decodeAuthorizationCalldata(authorizationData),
+            });
             execute({
               key,
               batch: onchain.batches.length,

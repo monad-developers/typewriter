@@ -183,82 +183,64 @@ export class ChainIdMismatchError extends Data.TaggedError(
   }
 }
 
-/** A settlement transaction was mined but reverted onchain. */
-export class SettlementRevertedError extends Data.TaggedError(
-  "SettlementRevertedError",
-)<{
-  transactionHash: Hex.Hex;
+/**
+ * The database doesn't recover to the chain: its checkpoint, or the
+ * settlements it stored, don't match what the chain or revm has. Nothing it
+ * holds is changed; restore it, or start a new `config.deployment`.
+ */
+export class RecoveryError extends Data.TaggedError("RecoveryError")<{
+  reason: string;
 }> {
   override get message() {
-    return `Settlement transaction ${this.transactionHash} reverted onchain`;
+    return `Failed to recover from the database: ${this.reason}`;
   }
 }
 
 /**
- * A settlement succeeded after an earlier one reverted. Each checks the
- * execution hash, so only an execution outside the runtime allows it.
+ * The chain went another way than revm: a settlement reverted, one passed
+ * its window without landing, or someone else force-executed while
+ * settlements were in flight. A new process starts from the chain.
  */
-export class SettlementAfterRevertError extends Data.TaggedError(
-  "SettlementAfterRevertError",
+export class RestartRequiredError extends Data.TaggedError(
+  "RestartRequiredError",
 )<{
-  transactionHash: Hex.Hex;
+  reason: string;
 }> {
   override get message() {
-    return `Settlement transaction ${this.transactionHash} succeeded after an earlier one reverted`;
+    return `Restart required: ${this.reason}`;
   }
 }
 
-/**
- * After a resync, the chain's `executionHash` is not where the first reverted
- * settlement started, so something outside the runtime executed.
- */
-export class ResyncMismatchError extends Data.TaggedError(
-  "ResyncMismatchError",
+/** A final `forceExecute` failed in revm, so revm and the chain differ. */
+export class ForceExecuteMismatchError extends Data.TaggedError(
+  "ForceExecuteMismatchError",
 )<{
+  queueIndex: bigint;
   blockNumber: bigint;
-  expected: Hex.Hex;
-  actual: Hex.Hex;
 }> {
   override get message() {
-    return `At block ${this.blockNumber}, the execution hash is ${this.actual}, but the reverted settlements start at ${this.expected}`;
-  }
-}
-
-/** A settlement did not land `blocks` blocks after it was first sent. */
-export class SettlementStuckError extends Data.TaggedError(
-  "SettlementStuckError",
-)<{
-  nonce: number;
-  transactionHash: Hex.Hex;
-  blocks: bigint;
-}> {
-  override get message() {
-    return `Settlement transaction ${this.transactionHash} with nonce ${this.nonce} did not land ${this.blocks} blocks after it was sent`;
+    return `Queue index ${this.queueIndex} was force-executed onchain in block ${this.blockNumber}, but failed in revm`;
   }
 }
 
 /**
- * The relayer's balance at a block rules out settling: something other than
- * the runtime spent from its key (`spentElsewhere`), so its nonce is no longer
- * the runtime's to count, or it can't pay for one settlement of the most gas
- * at the block's base fee (`insufficient`).
+ * The relayer's balance at a block can't pay for one settlement of the most
+ * gas at the block's base fee.
  */
 export class RelayerBalanceError extends Data.TaggedError(
   "RelayerBalanceError",
 )<{
-  reason: "spentElsewhere" | "insufficient";
+  reason: "insufficient";
   relayer: Hex.Hex;
   blockNumber: bigint;
   /** In wei. */
   balance: bigint;
-  /** What the runtime's own settlements left, or what one settlement needs. */
+  /** What one settlement needs. */
   required: bigint;
 }> {
   override get message() {
     const mon = (wei: bigint) => `${formatEther(wei)} MON`;
-    return this.reason === "spentElsewhere"
-      ? `Relayer ${this.relayer} has ${mon(this.balance)} at block ${this.blockNumber}, ${mon(this.required - this.balance)} less than the runtime's settlements left it; something else sends from its key, so the runtime can no longer count its nonce. Give typewriter a relayer key that nothing else uses.`
-      : `Relayer ${this.relayer} has ${mon(this.balance)} at block ${this.blockNumber}, less than the ${mon(this.required)} that one settlement of ${TX_GAS_LIMIT_CAP.toLocaleString("en-US")} gas costs at the block's base fee and the runtime's tip, so no settlement can land. Fund the relayer.`;
+    return `Relayer ${this.relayer} has ${mon(this.balance)} at block ${this.blockNumber}, less than the ${mon(this.required)} that one settlement of ${TX_GAS_LIMIT_CAP.toLocaleString("en-US")} gas costs at the block's base fee and the runtime's tip, so no settlement can land. Fund the relayer.`;
   }
 }
 
@@ -295,10 +277,8 @@ export type ProgramError =
   | WatchError
   | DbError
   | EvmError
-  | SettlementRevertedError
-  | SettlementAfterRevertError
-  | ResyncMismatchError
-  | SettlementStuckError
+  | RestartRequiredError
+  | ForceExecuteMismatchError
   | RelayerBalanceError
   | EnqueueRevertedError
   | EnqueueHaltedError
@@ -308,6 +288,12 @@ export type ProgramError =
 
 export type CreateTypewriterError =
   | DbError
+  | EnqueueRevertedError
+  | EnqueueHaltedError
+  | ForceExecuteMismatchError
+  | RecoveryError
+  | ExecuteMutationError
+  | SignTransactionError
   | DeploymentError
   | RpcError
   | NoDataReturnedError

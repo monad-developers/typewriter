@@ -49,9 +49,9 @@ contract Assessment is Typewriter {
         B
     }
 
-    constructor(SchedulerCredential[] memory schedulerCredentials) Typewriter(schedulerCredentials) {
-        FORCE_INCLUSION_DELAY = 365 days;
-    }
+    // The default `FORCE_INCLUSION_DELAY`, so the client can force-execute
+    // what the runtime has not settled while it is down.
+    constructor(SchedulerCredential[] memory schedulerCredentials) Typewriter(schedulerCredentials) {}
 
     function dispatch(uint8 mutation, bytes memory mutationData, bytes32 accountID) internal override {
         if (mutation == uint8(Mutation.A)) {
