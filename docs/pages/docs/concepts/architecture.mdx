@@ -1,12 +1,12 @@
 import { ArchitectureDiagram } from "../../../components/ArchitectureDiagram";
 
-# Architecture [Where your code runs: the client, the server, and the chain]
+# Architecture [Where your code runs]
 
 A Typewriter app runs code in three places:
 
 - **The client**, your frontend. It holds users' keys and signs mutations with `typewriter/client`.
 - **The server**, your backend. Typewriter runs inside it as a library: `createTypewriter` starts it, and your code passes the mutations clients send to `typewriter.execute()`.
-- **The chain**, where your contract is deployed. The contract defines your [state](/docs/concepts/state) and [mutations](/docs/concepts/mutations), and every accepted mutation is settled there.
+- **The chain**, where your contract is deployed. The contract defines your [state](/docs/concepts/state) and [mutations](/docs/concepts/mutations), and Typewriter settles every accepted mutation there, in transactions called _settlements_.
 
 <ArchitectureDiagram />
 

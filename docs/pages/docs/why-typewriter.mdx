@@ -2,11 +2,11 @@
 
 ## Features
 
-- **Custom sequencing**. Applications define their transaction ordering ([FIFO or batch](/docs/concepts/executing#ordering)).
-- **Fast confirmations**. Transactions accepted within milliseconds, before transactions finalize onchain.
-- **Built-in, modern account system**. Credential management, parallel nonces, expirations, permissions, and EIP-712 authorization with P-256, WebAuthn-P256, or secp256k1.
+- **Custom sequencing**. Applications choose the order their mutations execute in ([FIFO or batch](/docs/concepts/executing#ordering)).
+- **Fast confirmations**. Mutations are accepted within milliseconds, long before they finalize onchain.
+- **Built-in, modern account system**. Credential management, parallel nonce lanes, expirations, permissions, and EIP-712 authorization with P-256 keys, passkeys, or Ethereum keys.
 - **Gas sponsorship**. Users sign application mutations while the server pays for settlement transactions.
-- **Thousands of mutations per second**. An app can handle thousands of user actions per second, and each one is executed,  settled onchain, and queryable.
+- **Thousands of mutations per second**. One server accepts thousands of mutations per second, and settles each one onchain.
 - **No intermediaries**. No third party services required to run. End-to-end control over what users experience and powerful local development.
 
 ## Mutations, not transactions

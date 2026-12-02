@@ -2,10 +2,17 @@
 
 ## Supported chains
 
-Typewriter executes mutations under a Monad hardfork (`MonadEight`, `MonadNine`, `MonadTen`, or `MonadNext`).
+Typewriter runs on Monad. It executes mutations under one Monad hardfork, set with `hardfork`: `MonadEight`, `MonadNine`, `MonadTen` (the default), or `MonadNext`. Set it to the chain's current hardfork; see [same rules](/docs/advanced/simulated-execution#same-rules).
+
+```ts [src/index.ts]
+const typewriter = await createTypewriter(Token, {
+  // ...
+  hardfork: "MonadTen", // [!code focus]
+});
+```
 
 :::note
-The P-256 precompile (`address: 0x100`) is used for verifying P-256 and WebAuthn-P256 credentials
+P-256 and passkey credentials are verified with the chain's P-256 precompile, at `0x100`.
 :::
 
 ## Submitted transactions
@@ -26,4 +33,4 @@ A transaction on Monad can use at most 30 million gas, so Typewriter splits larg
 
 A mutation can be included in a block that a [chain reorganization](https://www.alchemy.com/overviews/what-is-a-reorg) later removes. Only mutations that haven't reached `finalized` can be affected.
 
-When Typewriter detects a reorg, it sends the affected settlements again unchanged, and their mutations land with the same results.
+When Typewriter detects a reorg, its mutations go back to `accepted`, and Typewriter sends the affected settlements again unchanged. They land with the same results.
