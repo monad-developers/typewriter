@@ -8,14 +8,18 @@ import type { Mutation } from "./assessment";
 import type { AssessmentMutations } from "./assessment-constants";
 
 /**
- * The key of a mutation in the events: its account and nonce. Every mutation
- * of a run has its own.
+ * The key of a mutation in the events: its account and nonce, and whether it
+ * creates the account. Every mutation of a run has its own: an account's
+ * creation and its first mutation share nonce 0.
  */
-export function mutationKey(authorization: {
-  accountID: unknown;
-  nonce: unknown;
+export function mutationKey({
+  name,
+  authorization,
+}: {
+  name: string;
+  authorization: { accountID: unknown; nonce: unknown };
 }): string {
-  return `${String(authorization.accountID).toLowerCase()}:${String(authorization.nonce)}`;
+  return `${name === "CreateAccount" ? "create:" : ""}${String(authorization.accountID).toLowerCase()}:${String(authorization.nonce)}`;
 }
 
 /** The name of a rejection: a revert's error name, or the error's tag. */
@@ -106,7 +110,7 @@ export function makeLifecycles() {
       if (event.status === "included" || event.status === "finalized") {
         return event.status;
       }
-      const key = mutationKey(event.authorization);
+      const key = mutationKey(event);
       const calls = waiting.get(key) ?? 0;
       if (event.status === "received") {
         waiting.set(key, calls + 1);

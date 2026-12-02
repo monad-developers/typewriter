@@ -1,5 +1,6 @@
 import type { KeyType } from "../src/client";
 import { EXPIRATION_MARGIN } from "../src/typewriter-constants";
+import type { NodeBehavior } from "./chain";
 import { Rng } from "./random";
 
 /** The contract's `FORCE_INCLUSION_DELAY`, after which anyone can force-execute an enqueue. */
@@ -54,6 +55,13 @@ export type Plan = {
      */
     feeSurgeRate: number;
     feeSurges: Weighted<number>;
+    /**
+     * How long a node that accepts a sent transaction takes to pass it on to
+     * the block producer. Until then no block can include it, and it can land
+     * after the runtime that sent it stopped, while another one runs. Past
+     * `MAX_SETTLEMENT_DELAY`, a settlement reverts.
+     */
+    propagationDelaysMs?: Weighted<number>;
   };
   generator: {
     /** The key type of each account. */
@@ -123,6 +131,8 @@ export type TransportPlan = {
   lagMs: number;
   /** How often a request applies, then answers after the runtime's request timeout. */
   slowRate: number;
+  /** How the endpoint answers a log range past its head. */
+  rangePastHead?: NodeBehavior["rangePastHead"];
 };
 
 export function makePlan(seed: string): Plan {
@@ -144,6 +154,20 @@ export function makePlan(seed: string): Plan {
       [15, 2],
       [35, 1],
     ],
+    propagationDelaysMs: at("chain.propagationDelaysMs").pick([
+      [[0, 1]],
+      [
+        [0, 9],
+        [2_000, 1],
+      ],
+      // Some land late in their settlement window, or past it.
+      [
+        [0, 18],
+        [20_000, 1],
+        [(EXPIRATION_MARGIN - 5) * 1_000, 1],
+        [(EXPIRATION_MARGIN + 5) * 1_000, 1],
+      ],
+    ] as Weighted<number>[]),
   };
 
   const accounts = at("generator.accounts");
@@ -253,8 +277,9 @@ export function makePlan(seed: string): Plan {
         ] as [number, number][]),
         errorRate: field("errorRate").pick([0, 0.01, 0.1]),
         applyThenErrorRate: field("applyThenErrorRate").pick([0, 0.01, 0.1]),
-        lagMs: field("lagMs").pick([0, 0, 100, 1_000]),
+        lagMs: field("lagMs").pick([0, 0, 100, 1_000, 5_000]),
         slowRate: field("slowRate").pick([0, 0.01, 0.05]),
+        rangePastHead: field("rangePastHead").pick(["error", "clamp"] as const),
       };
     },
   );

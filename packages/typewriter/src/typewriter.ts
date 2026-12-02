@@ -828,13 +828,17 @@ export function createTypewriterEffect<
       }),
     );
     // The checkpoint is final, so it's still on the chain, unless the
-    // database belongs to another one.
-    const checkpointBlock = yield* requestBlock(checkpoint.block_number);
-    if (checkpointBlock.hash !== checkpoint.block_hash) {
-      return yield* new RecoveryError({
-        reason: `the checkpoint is block ${checkpoint.block_number} ${checkpoint.block_hash}, but the chain has ${checkpointBlock.hash}`,
-      });
-    }
+    // database belongs to another one. Read by hash: by number, a provider
+    // that lags can still answer with a block a reorg has since replaced.
+    yield* requestBlock(checkpoint.block_hash).pipe(
+      Effect.catchTag("BlockNotFoundError", () =>
+        Effect.fail(
+          new RecoveryError({
+            reason: `the checkpoint is block ${checkpoint.block_number} ${checkpoint.block_hash}, which the chain doesn't have`,
+          }),
+        ),
+      ),
+    );
     // -------------------------------------------------------------------------
     // State
 
@@ -1312,9 +1316,11 @@ export function createTypewriterEffect<
       queueIndexes: bigint[],
       /** Mutations accepted before, executing again after a restart. */
       again?: "accepted",
+      /** The block to execute at, `latest` unless given. */
+      at?: { number: bigint; timestamp: bigint },
     ) =>
       Effect.gen(function* () {
-        const block = latest;
+        const block = at ?? latest;
         // Preimages are loaded from Postgres at startup and survive rewinds.
         const newPreimages: Hex.Hex[] = [];
         const accepted: (Execution & { mutation: AcceptedMutation })[] = [];
@@ -2139,8 +2145,12 @@ export function createTypewriterEffect<
     // before new work. A mutation now rejected is dropped.
     const pending = stored
       .map(({ calldata }) => {
-        const { mutations, queueIndexes } = decodeSettlement(app, calldata);
+        const { timestamp, mutations, queueIndexes } = decodeSettlement(
+          app,
+          calldata,
+        );
         return {
+          timestamp,
           mutations: mutations.filter(
             (mutation) => !onchain.has(mutationKey(mutation)),
           ),
@@ -2161,11 +2171,20 @@ export function createTypewriterEffect<
       rejections: [] as Effect.Effect<void>[],
       after: [] as Effect.Effect<void>[],
     };
-    for (const { mutations, queueIndexes } of pending) {
+    // Every settlement of a mutation is pinned at least `EXPIRATION_MARGIN`
+    // before it expires, so none can land after a restart drops it as
+    // expired. While a stored settlement can still land after the reconciled
+    // block, its mutations execute again at its timestamp, as they would if
+    // it landed. Once it can't, they execute now, and must outlast the margin
+    // from now, or are dropped.
+    for (const { timestamp, mutations, queueIndexes } of pending) {
+      const open =
+        reconciled.timestamp <= timestamp + BigInt(EXPIRATION_MARGIN);
       const group = yield* executeGroup(
         mutations.map((mutation) => ({ mutation })),
         queueIndexes,
-        "accepted",
+        open ? "accepted" : undefined,
+        open ? { number: latest.number, timestamp } : undefined,
       );
       reexecuted.statements.push(...group.statements);
       reexecuted.rejections.push(...group.rejections);

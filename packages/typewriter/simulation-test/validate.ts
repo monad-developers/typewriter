@@ -192,6 +192,19 @@ function checkOutcomes(check: Check, run: Run, onchain: Onchain) {
         check.fail(`${label}: rejected with ${error}, want ${want}`);
       }
     }
+    // A call's margin check refuses an expired authorization or credential
+    // before it executes, so only a runtime executing the mutation again
+    // rejects it as expired, and that drop is final: the mutation must never
+    // execute onchain after it.
+    const expiredDrop = rejections.find(
+      (error) =>
+        error === "AuthorizationExpired" || error === "CredentialExpired",
+    );
+    if (onChain !== undefined && expiredDrop !== undefined) {
+      check.fail(
+        `${label}: dropped with ${expiredDrop}, but executed onchain at ${onChain.executionIndex}. ${trail(run, key)}`,
+      );
+    }
     if (via === "enqueue" && events.has(key)) {
       check.fail(`${label}: has mutation events, want none`);
     }
@@ -309,7 +322,13 @@ function checkOrder(
   const labels = (keys: readonly string[]) => keys.map(check.label);
 
   if (ordering.order === "fifo") {
-    check.equal(labels(batches.flat()), labels(called), "FIFO execution order");
+    const order = batches.flat();
+    const first = order.findIndex((key, i) => key !== called[i]);
+    check.equal(
+      labels(order),
+      labels(called),
+      `FIFO execution order${first < 0 ? "" : ` (first out of order: ${trail(run, called[first]!)}; executed in its place: ${trail(run, order[first]!)})`}`,
+    );
   } else {
     const rank = (key: string) => {
       const name = check.submissions.get(key)?.mutation.name ?? "";
@@ -477,7 +496,7 @@ function checkMutationEvents(check: Check, run: Run, onchain: Onchain) {
   );
   const indexes = new Map<string, number[]>();
   for (const [i, event] of run.mutationEvents.entries()) {
-    const key = mutationKey(event.authorization);
+    const key = mutationKey(event);
     indexes.set(key, [...(indexes.get(key) ?? []), i]);
   }
 
@@ -571,12 +590,22 @@ function checkMutationEvents(check: Check, run: Run, onchain: Onchain) {
       }
       const last = life.at(-1);
       const crashed = last !== undefined && last.incarnation < incarnation(i);
+      // A runtime that reconciled to a final block before the one that
+      // included the mutation executes it again, until it sees that block.
+      // A final inclusion is always reconciled.
+      if (kind === "accepted" && crashed && last.kind === "included") {
+        while (life.at(-1)?.kind === "included") life.pop();
+      }
+      const before = life.at(-1);
       // A crash forgets a mutation whose row had not committed, and the call
       // after it is accepted again.
-      if (kind === "accepted" && last?.kind === "accepted") {
-        last.incarnation = incarnation(i);
+      if (kind === "accepted" && before?.kind === "accepted") {
+        before.incarnation = incarnation(i);
         continue;
       }
+      // A drop repeats after a crash. A call made again after a runtime
+      // executed the mutation again, and refused, also counts as a drop.
+      if (kind === "dropped" && before?.kind === "dropped") continue;
       // The next runtime starts over from the last block it had finalized.
       if (kind === "included" && crashed) {
         while (
@@ -618,7 +647,12 @@ function checkMutationEvents(check: Check, run: Run, onchain: Onchain) {
       onChain === undefined || via === "enqueue"
         ? []
         : ["accepted", "included", "finalized"],
-      `${label} mutation event statuses`,
+      `${label} mutation event statuses (${at
+        .map((i) => {
+          const event = run.mutationEvents[i]!;
+          return `${kinds[i]}${event.status === "rejected" ? ` with ${errorName(event.error)}` : ""} in runtime ${incarnation(i)}${"blockNumber" in event ? ` at block ${event.blockNumber}` : ""}`;
+        })
+        .join(", ")})`,
     );
     check.equal(
       seen.map(({ name, params, authorization }) => ({
@@ -704,7 +738,7 @@ function checkBatchEvents(
     .map(({ id, mutations }) => ({
       id,
       keys: mutations
-        .map((mutation) => mutationKey(mutation.authorization))
+        .map((mutation) => mutationKey(mutation))
         .filter((key) => !dropped.has(key)),
     }))
     .filter(({ keys }) => keys.length > 0);
@@ -756,7 +790,7 @@ function checkBatchEventsAcrossCrashes(
       continue;
     }
     const keys = event.mutations
-      .map((mutation) => mutationKey(mutation.authorization))
+      .map((mutation) => mutationKey(mutation))
       .filter((key) => !dropped.has(key))
       .join();
     statuses.set(keys, [
@@ -1144,9 +1178,27 @@ function droppedKeys(run: Run): Set<string> {
   const kinds = lifecycles(run);
   return new Set(
     run.mutationEvents.flatMap((event, i) =>
-      kinds[i] === "dropped" ? [mutationKey(event.authorization)] : [],
+      kinds[i] === "dropped" ? [mutationKey(event)] : [],
     ),
   );
+}
+
+/** A submission's label and mutation events, each with its runtime, for failure messages. */
+function trail(run: Run, key: string): string {
+  const kinds = lifecycles(run);
+  const incarnation = incarnationOf(
+    run.crashes.map((crash) => crash.mutationEvents),
+  );
+  const events = run.mutationEvents.flatMap((event, i) =>
+    mutationKey(event) === key
+      ? [
+          `${kinds[i]}${event.status === "rejected" ? ` with ${errorName(event.error)}` : ""} in runtime ${incarnation(i)}${"blockNumber" in event ? ` at block ${event.blockNumber}` : ""}`,
+        ]
+      : [],
+  );
+  const label =
+    run.submissions.find((submission) => submission.key === key)?.label ?? key;
+  return `${label}: ${events.join(", ")}`;
 }
 
 /** Which runtime emitted event `i`, given the count of events at each crash. */
@@ -1159,7 +1211,7 @@ function eventsByKey(
 ): Map<string, MutationEvent<AssessmentMutations>[]> {
   const events = new Map<string, MutationEvent<AssessmentMutations>[]>();
   for (const event of run.mutationEvents) {
-    const key = mutationKey(event.authorization);
+    const key = mutationKey(event);
     events.set(key, [...(events.get(key) ?? []), event]);
   }
   return events;

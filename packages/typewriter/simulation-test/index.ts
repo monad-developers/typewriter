@@ -82,7 +82,8 @@ import { validate } from "./validate";
 /**
  * Usage: `SEED=<seed> bun simulation-test/index.ts [--plan <file>] [--print-plan]`
  *
- * Without `--plan`, the plan is generated from the seed.
+ * Without `--plan`, the plan is generated from the seed. With `--plan`, the
+ * seed, if set, replaces the plan's.
  */
 const args = process.argv.slice(2);
 const planFile = args.includes("--plan")
@@ -90,10 +91,15 @@ const planFile = args.includes("--plan")
   : undefined;
 const { SEED } = process.env;
 
+// `SEED` with a plan file reseeds the run's draws, such as each request's
+// latency and when crashes come, so one scenario runs many ways.
 const plan: Plan =
   planFile === undefined
     ? makePlan(SEED || Hex.random(32))
-    : await Bun.file(planFile).json();
+    : {
+        ...((await Bun.file(planFile).json()) as Plan),
+        ...(SEED ? { seed: SEED } : {}),
+      };
 
 if (args.includes("--print-plan")) console.log(JSON.stringify(plan, null, 2));
 
@@ -299,7 +305,8 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
   const clock = makeSimClock(startMs, scheduler.schedule);
   const simChain: Chain = {
     request: (request) => scheduler.io(chain.request(request)),
-    read: (request, asOfMs) => scheduler.io(chain.read(request, asOfMs)),
+    read: (request, asOfMs, node) =>
+      scheduler.io(chain.read(request, asOfMs, node)),
     stateDiff: chain.stateDiff,
     clearedAt: (address, slot) => scheduler.io(chain.clearedAt(address, slot)),
     mine: (atMs) => scheduler.io(chain.mine(atMs)),
@@ -328,6 +335,8 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       chain: simChain,
       index,
       onSent: () => crashPoints.sent?.(),
+      // In the world's scope, which outlives each runtime.
+      relay: (pass) => Effect.asVoid(Effect.forkIn(pass, scope)),
     }),
   ) as [
     ReturnType<typeof makeSimTransport>,
@@ -452,7 +461,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       }
       const at = run.mutationEvents.push(event) - 1;
       progressedAt = Math.max(progressedAt, clock.currentTimeMillisUnsafe());
-      const key = mutationKey(event.authorization);
+      const key = mutationKey(event);
       const kind = lifecycle.of(event);
       const state = progress.get(key) ?? {
         finalized: false,
@@ -474,7 +483,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
       if (margin !== undefined) {
         runListenerCheck(
           checkExpiry(
-            mutationKey(event.authorization),
+            mutationKey(event),
             // The authorization's, or the credential's.
             event.status === "rejected" &&
               event.error._tag === "MutationExpiresTooSoonError"
@@ -930,7 +939,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
         const mutation = deepFreeze(createAccount(manifest, signer));
         const submission: Submission = {
           label: `CreateAccount ${index}`,
-          key: mutationKey(mutation.authorization),
+          key: mutationKey(mutation),
           via: "execute",
           mutation,
           expected: {
@@ -971,7 +980,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
         );
         const submission: Submission = {
           label: stepLabel(step),
-          key: mutationKey(mutation.authorization),
+          key: mutationKey(mutation),
           via: step.via,
           mutation,
           expected: expect(step),
@@ -1009,6 +1018,17 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
         yield* Effect.sleep(Duration.millis(plan.chain.blockTimeMs));
       }
       yield* FiberSet.awaitEmpty(listenerChecks);
+      // A settlement can still land, or fail to, after every submission
+      // ended: one sent before a crash can arrive late, and take the nonce of
+      // one sent after. The runtime restarts if it must, and the run ends
+      // once every settlement it stored is final.
+      while (
+        (yield* scheduler
+          .io(db.run(builder.select().from(app.typewriterSchema.settlements)))
+          .pipe(Effect.orDie)).length > 0
+      ) {
+        yield* Effect.sleep(Duration.millis(plan.chain.blockTimeMs));
+      }
       // A crash in progress ends with a runtime up.
       yield* drive(false);
       return typewriter;
@@ -1078,7 +1098,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
           .map(
             ({ label, key, results }) =>
               `${label} (${key}): returned ${results.map(({ error }) => error ?? "ok").join(", ")}; events ${run.mutationEvents
-                .filter((event) => mutationKey(event.authorization) === key)
+                .filter((event) => mutationKey(event) === key)
                 .map(({ status }) => status)
                 .join(", ")}; in block events ${run.blockEvents
                 .filter((event) =>
@@ -1087,9 +1107,7 @@ const simulate = Effect.fnUntraced(function* (plan: Plan) {
                     : "batches" in event
                       ? event.batches.flatMap((batch) => batch.mutations)
                       : []
-                  ).some(
-                    (mutation) => mutationKey(mutation.authorization) === key,
-                  ),
+                  ).some((mutation) => mutationKey(mutation) === key),
                 )
                 .map(({ number, status }) => `${number} ${status}`)
                 .join(", ")}`,

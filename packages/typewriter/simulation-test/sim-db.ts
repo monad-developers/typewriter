@@ -19,11 +19,20 @@ const ROLLBACK = compile(
   ),
 );
 
+/** A timestamp as Postgres writes one, such as `2026-12-02 03:07:25.853+00`. */
+const TIMESTAMP =
+  /\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}(:?\d{2})?|Z)?/g;
+
+/**
+ * The statements and their parameters, as a key for draws. Postgres stamps
+ * `accepted_at` with its own clock, and recovery writes those stamps back, so
+ * timestamps are left out: a draw keyed by one would differ between runs.
+ */
 function statementsKey(statements: CompiledStatement[]): string {
   return JSON.stringify(
     statements.map(({ sql, params }) => [sql, params]),
     (_, value) => (typeof value === "bigint" ? value.toString() : value),
-  );
+  ).replace(TIMESTAMP, "<timestamp>");
 }
 
 /**

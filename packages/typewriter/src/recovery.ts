@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Duration, Effect, Schedule } from "effect";
 import { AbiFunction, Hex } from "ox";
 import { getAbiItem, toEventSelector } from "viem";
 import type { DeployedTypewriterApp } from "./config";
@@ -6,7 +6,7 @@ import {
   decodeAuthorizationCalldata,
   decodeMutationCalldata,
 } from "./encoding";
-import { Rpc, type RpcError } from "./rpc";
+import { BlockNotFoundError, Rpc, type RpcError } from "./rpc";
 import { requestBlock } from "./rpc-request";
 import { TYPEWRITER_ABI } from "./typewriter-constants";
 import type { ReceivedMutation } from "./typewriter-types";
@@ -80,6 +80,29 @@ export type ChainLog = {
  * after block `from` up to block `to`, in chain order, with each settlement's
  * calldata. `to` is final, so the logs are too.
  */
+/**
+ * The input of a transaction in block `blockHash`. A provider behind the one
+ * that had the log doesn't have it yet, so the read is retried on the next.
+ */
+function readInput(transactionHash: Hex.Hex, blockHash: Hex.Hex) {
+  return Effect.gen(function* () {
+    const rpc = yield* Rpc;
+    const transaction = yield* rpc.request({
+      method: "eth_getTransactionByHash",
+      params: [transactionHash],
+    });
+    if (transaction === null || transaction.blockHash !== blockHash) {
+      return yield* new BlockNotFoundError({ block: blockHash });
+    }
+    return transaction.input;
+  }).pipe(
+    Effect.retry({
+      while: (error) => error._tag === "BlockNotFoundError",
+      schedule: Schedule.spaced(Duration.millis(200)),
+    }),
+  );
+}
+
 export function readChainLogs(
   app: DeployedTypewriterApp,
   from: bigint,
@@ -118,10 +141,7 @@ export function readChainLogs(
           log: { topics, data: log.data, transactionHash },
           transactionIndex: Hex.toNumber(log.transactionIndex!),
           ...(topics[0] === SETTLED && {
-            calldata: (yield* rpc.request({
-              method: "eth_getTransactionByHash",
-              params: [transactionHash],
-            }))!.input,
+            calldata: yield* readInput(transactionHash, log.blockHash!),
           }),
         });
       }

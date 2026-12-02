@@ -3,7 +3,11 @@ import { AbiFunction, AbiParameters, Hash, Hex } from "ox";
 import { decodeEventLog, getAbiItem, toEventSelector } from "viem";
 import type { DeployedTypewriterApp } from "../src/config";
 import { decodeAuthorizationCalldata } from "../src/encoding";
-import { EXPIRATION_MARGIN, TYPEWRITER_ABI } from "../src/typewriter-constants";
+import {
+  BUILTIN_MUTATIONS,
+  EXPIRATION_MARGIN,
+  TYPEWRITER_ABI,
+} from "../src/typewriter-constants";
 import type { Inclusion } from "../src/typewriter-types";
 import type { Chain } from "./chain";
 import { mutationKey, type Submission } from "./run";
@@ -237,9 +241,13 @@ export function readOnchain({
               batch.mutationData[i]!,
               authorizationData,
             );
-            const key = mutationKey(
-              decodeAuthorizationCalldata(authorizationData),
-            );
+            const key = mutationKey({
+              name:
+                batch.mutations[i] === BUILTIN_MUTATIONS.CreateAccount.id
+                  ? "CreateAccount"
+                  : "",
+              authorization: decodeAuthorizationCalldata(authorizationData),
+            });
             execute({
               key,
               batch: onchain.batches.length,
