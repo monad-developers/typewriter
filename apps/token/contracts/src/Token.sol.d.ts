@@ -4,7 +4,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
   readonly storageLayout: {
     readonly storage: readonly [
       {
-        readonly astId: 856;
+        readonly astId: 866;
         readonly contract: "src/Token.sol:Token";
         readonly label: "accounts";
         readonly offset: 0;
@@ -12,7 +12,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly type: "t_mapping(t_bytes32,t_struct(Account)26_storage)";
       },
       {
-        readonly astId: 860;
+        readonly astId: 870;
         readonly contract: "src/Token.sol:Token";
         readonly label: "queue";
         readonly offset: 0;
@@ -20,36 +20,28 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
         readonly type: "t_array(t_struct(QueuedMutation)803_storage)dyn_storage";
       },
       {
-        readonly astId: 862;
-        readonly contract: "src/Token.sol:Token";
-        readonly label: "executionIndex";
-        readonly offset: 0;
-        readonly slot: "2";
-        readonly type: "t_uint256";
-      },
-      {
-        readonly astId: 864;
+        readonly astId: 872;
         readonly contract: "src/Token.sol:Token";
         readonly label: "executionHash";
         readonly offset: 0;
-        readonly slot: "3";
+        readonly slot: "2";
         readonly type: "t_bytes32";
       },
       {
-        readonly astId: 867;
+        readonly astId: 875;
         readonly contract: "src/Token.sol:Token";
         readonly label: "scheduler";
         readonly offset: 0;
-        readonly slot: "4";
+        readonly slot: "3";
         readonly type: "t_struct(Scheduler)159_storage";
       },
       {
-        readonly astId: 42890;
+        readonly astId: 42897;
         readonly contract: "src/Token.sol:Token";
         readonly label: "state";
         readonly offset: 0;
-        readonly slot: "7";
-        readonly type: "t_struct(State)42881_storage";
+        readonly slot: "6";
+        readonly type: "t_struct(State)42888_storage";
       },
     ];
     readonly types: {
@@ -303,13 +295,13 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
           },
         ];
       };
-      readonly "t_struct(State)42881_storage": {
+      readonly "t_struct(State)42888_storage": {
         readonly encoding: "inplace";
         readonly label: "struct State";
         readonly numberOfBytes: "64";
         readonly members: readonly [
           {
-            readonly astId: 42876;
+            readonly astId: 42883;
             readonly contract: "src/Token.sol:Token";
             readonly label: "totalSupply";
             readonly offset: 0;
@@ -317,7 +309,7 @@ declare const entrypoint: import("typewriter").TypewriterSolidityEntrypoint<{
             readonly type: "t_uint256";
           },
           {
-            readonly astId: 42880;
+            readonly astId: 42887;
             readonly contract: "src/Token.sol:Token";
             readonly label: "balances";
             readonly offset: 0;
