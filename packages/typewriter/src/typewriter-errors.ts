@@ -61,6 +61,21 @@ export class InvalidMutationError extends Data.TaggedError(
   }
 }
 
+/**
+ * The function that computes a privileged mutation's params from state threw,
+ * returned a promise, or returned params that the mutation doesn't take.
+ */
+export class PrivilegedParamsError extends Data.TaggedError(
+  "PrivilegedParamsError",
+)<{
+  mutation: string;
+  cause: unknown;
+}> {
+  override get message() {
+    return `Could not compute the params of privileged mutation '${this.mutation}'`;
+  }
+}
+
 export class EncodeMutationError extends Data.TaggedError(
   "EncodeMutationError",
 )<{
@@ -259,6 +274,7 @@ export class TypewriterStoppedError extends Data.TaggedError(
 }
 
 export type ExecuteMutationError =
+  | PrivilegedParamsError
   | EncodeMutationError
   | EvmError
   | MutationRevertedError

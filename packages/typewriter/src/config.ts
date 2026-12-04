@@ -177,6 +177,19 @@ export type TypewriterConfig<
   sequencing?: TypewriterSequencingConfig<sequencingConfig>;
 };
 
+/**
+ * A trigger as the runtime calls it: with the app's `state` and the accepted
+ * mutation's event, returning the privileged mutations to execute next.
+ */
+export type RuntimeTrigger = (args: {
+  state: unknown;
+  mutation: unknown;
+}) => readonly { name: string; params: unknown }[];
+
+export type RuntimeTriggers = {
+  readonly [name: string]: RuntimeTrigger | undefined;
+};
+
 /** The Anvil that `dev` mode started, which fills in the chain fields. */
 export type DevChain = {
   /** Anvil's first account: the deployment's root, scheduler, and relayer. */
@@ -239,6 +252,8 @@ export type TypewriterApp = {
         batchIntervalMs: number;
         batchOrder: string[];
       };
+  /** `config.triggers`, by the name of the mutation that fires each. */
+  triggers: Map<string, RuntimeTrigger>;
 };
 
 /** A `TypewriterApp` with its deployment's address resolved. */
@@ -419,6 +434,28 @@ function validateMutationDefinitions(mutations: {
 }
 
 /** `batchOrder` after the built-in mutations, which always come first. */
+function resolveTriggers(
+  triggers: RuntimeTriggers,
+  mutations: { readonly [name: string]: ResolvedTypewriterMutationConfig },
+): Map<string, RuntimeTrigger> {
+  const resolved = new Map<string, RuntimeTrigger>();
+  for (const [name, trigger] of Object.entries(triggers)) {
+    if (trigger === undefined) continue;
+    if (!Object.hasOwn(mutations, name)) {
+      throw new ConfigError({
+        message: `config.triggers names ${name}, which is not a mutation`,
+      });
+    }
+    if (typeof trigger !== "function") {
+      throw new ConfigError({
+        message: `config.triggers.${name} must be a function`,
+      });
+    }
+    resolved.set(name, trigger);
+  }
+  return resolved;
+}
+
 function resolveBatchOrder(
   batchOrder: readonly string[],
   mutations: { readonly [name: string]: ResolvedTypewriterMutationConfig },
@@ -438,7 +475,11 @@ function resolveBatchOrder(
 }
 
 export function createTypewriterApp(params: {
-  config: TypewriterConfig;
+  /**
+   * `triggers` runs privileged mutations right after a mutation is accepted,
+   * keyed by that mutation's name. `createTypewriter` types each one.
+   */
+  config: TypewriterConfig & { triggers?: RuntimeTriggers };
   contractName: string;
   abi: Abi;
   /** Creation bytecode, without constructor arguments. */
@@ -500,6 +541,7 @@ export function createTypewriterApp(params: {
           ),
         }
       : { order: "fifo" as const };
+  const triggers = resolveTriggers(config.triggers ?? {}, mutations);
 
   return {
     dev,
@@ -522,5 +564,6 @@ export function createTypewriterApp(params: {
     blockPollingIntervalMs:
       config.blockPollingIntervalMs ?? DEFAULT_BLOCK_POLLING_INTERVAL_MS,
     sequencing,
+    triggers,
   };
 }
