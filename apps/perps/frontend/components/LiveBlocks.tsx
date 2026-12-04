@@ -1,0 +1,135 @@
+import { useState } from "react";
+import {
+  type LiveBatch,
+  type LiveBlock,
+  useLiveBlocks,
+} from "../hooks/useLiveBlocks";
+import { useTps } from "../hooks/useTps";
+import { Link } from "../lib/router";
+
+function batchColor(mutationCount: number): string {
+  if (mutationCount <= 1) return "bg-blue-200";
+  if (mutationCount <= 3) return "bg-blue-300";
+  if (mutationCount <= 5) return "bg-blue-400";
+  if (mutationCount <= 8) return "bg-blue-500";
+  return "bg-blue-600";
+}
+
+const BLOCK_QUEUE_SIZE = 8;
+const BLOCK_INNER_SLOTS = 8;
+const BLOCK_INNER_KEYS = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+function BatchSlots({ batches }: { batches: LiveBatch[] }) {
+  const bySlot = new Array<LiveBatch | undefined>(BLOCK_INNER_SLOTS);
+  for (const [i, b] of batches.entries()) {
+    bySlot[i % BLOCK_INNER_SLOTS] = b;
+  }
+
+  return (
+    <div
+      className="grid gap-1 flex-1 min-h-0"
+      style={{
+        gridTemplateColumns: "1fr",
+        gridTemplateRows: `repeat(${BLOCK_INNER_SLOTS}, 1fr)`,
+      }}
+    >
+      {BLOCK_INNER_KEYS.map((key, i) => {
+        const batch = bySlot[i];
+        return (
+          <div
+            key={key}
+            className={
+              batch
+                ? batchColor(batch.mutationCount)
+                : "border border-dashed border-zinc-300"
+            }
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function BlockColumn({ block }: { block: LiveBlock }) {
+  return (
+    <Link
+      to={`/block/${block.number}`}
+      className="border border-black flex flex-col gap-1 h-full overflow-hidden p-2 hover:bg-zinc-50"
+    >
+      <div className="text-sm shrink-0 truncate">block {block.number}</div>
+      <BatchSlots batches={block.batches} />
+    </Link>
+  );
+}
+
+function FormingBlockColumn({ batches }: { batches: LiveBatch[] }) {
+  return (
+    <div className="border border-dashed border-black flex flex-col gap-1 h-full overflow-hidden p-2">
+      <div className="text-sm shrink-0 truncate">accepted</div>
+      <BatchSlots batches={batches} />
+    </div>
+  );
+}
+
+export function LiveBlocks() {
+  const { data } = useLiveBlocks();
+  const { data: tps } = useTps();
+  const [frozenBlocks, setFrozenBlocks] = useState<LiveBlock[] | null>(null);
+
+  const blocks = data?.includedBlocks ?? [];
+  const displayBlocks = (frozenBlocks ?? blocks).slice(0, BLOCK_QUEUE_SIZE);
+  const isPaused = frozenBlocks !== null;
+
+  const handleHoverChange = (hovered: boolean) => {
+    if (hovered) {
+      setFrozenBlocks((prev) => prev ?? blocks);
+    } else {
+      setFrozenBlocks(null);
+    }
+  };
+
+  return (
+    <div className="w-full flex flex-col gap-4 px-6 py-6">
+      <h2 className="text-lg font-semibold flex items-baseline gap-3">
+        <span>Activity stream</span>
+        {tps != null && (
+          <span className="text-base font-normal tabular-nums">
+            {tps.toFixed(1)} tps
+          </span>
+        )}
+        {isPaused && (
+          <span
+            title="paused"
+            className="inline-flex items-center gap-0.5 text-zinc-500"
+          >
+            <span className="inline-block w-[3px] h-[10px] bg-current" />
+            <span className="inline-block w-[3px] h-[10px] bg-current" />
+          </span>
+        )}
+      </h2>
+      <div
+        className="grid gap-2"
+        style={{
+          height: 240,
+          gridTemplateColumns: `minmax(0, 1fr) repeat(${BLOCK_QUEUE_SIZE}, minmax(0, 1fr))`,
+        }}
+      >
+        <FormingBlockColumn batches={data?.acceptedBatches ?? []} />
+        <section
+          aria-label="landed blocks"
+          onPointerEnter={() => handleHoverChange(true)}
+          onPointerLeave={() => handleHoverChange(false)}
+          className="grid gap-2 h-full"
+          style={{
+            gridColumn: `span ${BLOCK_QUEUE_SIZE}`,
+            gridTemplateColumns: `repeat(${BLOCK_QUEUE_SIZE}, minmax(0, 1fr))`,
+          }}
+        >
+          {displayBlocks.map((block) => (
+            <BlockColumn key={block.hash} block={block} />
+          ))}
+        </section>
+      </div>
+    </div>
+  );
+}
