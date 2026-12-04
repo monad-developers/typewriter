@@ -18,6 +18,7 @@ import type {
   createTypewriter,
   Typewriter,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./index";
 import type { TypewriterSolidityEntrypoint } from "./sol-build";
 import { BUILTIN_MUTATIONS } from "./typewriter-constants";
@@ -188,6 +189,64 @@ test("createTypewriterApp rejects a privileged mutation ID used twice", () => {
   ).toThrow("Privileged mutation Halt reuses privileged mutation ID 0");
 });
 
+test("createTypewriterApp keeps each trigger by the mutation that fires it", () => {
+  const trigger = () => [];
+  const app = createTypewriterApp({
+    ...SOLIDITY_APP,
+    mutations: PRIVILEGED_MUTATIONS,
+    config: {
+      ...publicConfig,
+      triggers: { Ping: trigger, SetPrice: undefined },
+    },
+  });
+  expect([...app.triggers]).toEqual([["Ping", trigger]]);
+});
+
+test("createTypewriterApp rejects a trigger for no mutation, or one that is not a function", () => {
+  expect(() =>
+    createTypewriterApp({
+      ...SOLIDITY_APP,
+      mutations: PRIVILEGED_MUTATIONS,
+      config: { ...publicConfig, triggers: { Pong: () => [] } },
+    }),
+  ).toThrow("config.triggers names Pong, which is not a mutation");
+  expect(() =>
+    createTypewriterApp({
+      ...SOLIDITY_APP,
+      mutations: PRIVILEGED_MUTATIONS,
+      config: {
+        ...publicConfig,
+        triggers: { Ping: "SetPrice" as unknown as () => [] },
+      },
+    }),
+  ).toThrow("config.triggers.Ping must be a function");
+});
+
+test("TypewriterTriggers types each trigger by the mutation that fires it", () => {
+  type Triggers = TypewriterTriggers<
+    typeof STORAGE_LAYOUT,
+    typeof PRIVILEGED_MUTATIONS
+  >;
+  type PingTrigger = NonNullable<Triggers["Ping"]>;
+  type Args = Parameters<PingTrigger>[0];
+  type State = StorageView<typeof STORAGE_LAYOUT, false>["state"];
+  type Price = { price: bigint | string };
+
+  expectTypeOf<keyof Triggers>().toEqualTypeOf<
+    "Ping" | "SetPrice" | "CreateAccount" | "AddCredential" | "RemoveCredential"
+  >();
+  expectTypeOf<Args["state"]>().toEqualTypeOf<State>();
+  expectTypeOf<Args["mutation"]["name"]>().toEqualTypeOf<"Ping">();
+  expectTypeOf<Args["mutation"]["status"]>().toEqualTypeOf<"accepted">();
+  expectTypeOf<Args["mutation"]["params"]["amount"]>().toEqualTypeOf<bigint>();
+  expectTypeOf<ReturnType<PingTrigger>>().toEqualTypeOf<
+    readonly {
+      name: "SetPrice";
+      params: Price | ((state: State) => Price);
+    }[]
+  >();
+});
+
 test("Typewriter executes privileged mutations only with executePrivileged", () => {
   const app = createTypewriterTest<
     typeof STORAGE_LAYOUT,
@@ -208,9 +267,12 @@ test("Typewriter executes privileged mutations only with executePrivileged", () 
     "Ping" | "CreateAccount" | "AddCredential" | "RemoveCredential"
   >();
 
-  expectTypeOf<
-    Parameters<typeof app.executePrivileged<"SetPrice">>[1]
-  >().toEqualTypeOf<{ price: bigint | string }>();
+  type Params = Parameters<typeof app.executePrivileged<"SetPrice">>[1];
+  type Price = { price: bigint | string };
+  expectTypeOf<Params>().toEqualTypeOf<
+    | Price
+    | ((state: StorageView<typeof STORAGE_LAYOUT, false>["state"]) => Price)
+  >();
 });
 
 test("validateConfig lists every missing network field outside dev", () => {

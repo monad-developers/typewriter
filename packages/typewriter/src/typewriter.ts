@@ -128,6 +128,7 @@ import {
   MutationHaltedError,
   MutationRevertedError,
   MutationTooLargeError,
+  PrivilegedParamsError,
   type ProgramError,
   ProgramStoppedError,
   RecoveryError,
@@ -210,7 +211,7 @@ export type TypewriterEffect<
     const name extends PrivilegedMutationName<mutationsConfig>,
   >(
     name: name,
-    params: PrivilegedMutationParams<mutationsConfig, name>,
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>,
   ) => Effect.Effect<void, ExecuteError>;
   on: On<sequencingConfig, mutationsConfig, Effect.Effect<() => void>>;
   /**
@@ -219,6 +220,55 @@ export type TypewriterEffect<
    * as long as the typewriter is in use.
    */
   program: Effect.Effect<never, ProgramError>;
+};
+
+/**
+ * A privileged mutation's params, or a synchronous function that computes
+ * them from the app's `state` just before the mutation executes, after every
+ * execution before it in its batch.
+ */
+export type PrivilegedMutationParamsInput<
+  storageConfig extends StorageConfig,
+  mutationsConfig extends MutationsConfig,
+  name extends PrivilegedMutationName<mutationsConfig>,
+> =
+  | PrivilegedMutationParams<mutationsConfig, name>
+  | ((
+      state: StorageRootProperty<storageConfig, "state">,
+    ) => PrivilegedMutationParams<mutationsConfig, name>);
+
+/** A privileged mutation that a trigger returns, to execute next. */
+export type TriggeredMutation<
+  storageConfig extends StorageConfig,
+  mutationsConfig extends MutationsConfig,
+> = {
+  [name in PrivilegedMutationName<mutationsConfig>]: {
+    name: name;
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>;
+  };
+}[PrivilegedMutationName<mutationsConfig>];
+
+/**
+ * Privileged mutations to execute right after a mutation is accepted, keyed
+ * by that mutation's name. Each trigger gets the app's `state`, which already
+ * holds the accepted mutation's writes, and the accepted mutation's event. The
+ * mutations it returns execute next, in order, before anything else in the
+ * batch, and don't fire triggers themselves. A trigger is synchronous and
+ * holds up the batch while it runs, so keep it cheap. One that throws is
+ * logged and fires nothing, and a returned mutation that is rejected is
+ * logged and dropped.
+ */
+export type TypewriterTriggers<
+  storageConfig extends StorageConfig = StorageConfig,
+  mutationsConfig extends MutationsConfig = MutationsConfig,
+> = {
+  [name in keyof mutationsConfig & string]?: (args: {
+    state: StorageRootProperty<storageConfig, "state">;
+    mutation: Extract<
+      MutationEvent<mutationsConfig>,
+      { name: name; status: "accepted" }
+    >;
+  }) => readonly TriggeredMutation<storageConfig, mutationsConfig>[];
 };
 
 const WATCH_BUFFER_SIZE = 16;
@@ -327,7 +377,7 @@ function updateMutationToUnincluded(
 }
 
 function mutationToEvent(mutation: RuntimeMutation): MutationEvent {
-  const { config: _config, ...event } = mutation;
+  const { config: _config, resolveParams: _resolveParams, ...event } = mutation;
   return event as MutationEvent;
 }
 
@@ -1220,6 +1270,112 @@ export function createTypewriterEffect<
         }
       });
 
+    /**
+     * Computes the params of a privileged mutation submitted with a function
+     * of state, from the state it is about to execute against: after every
+     * execution before it in its group. It fails, rejecting only the
+     * mutation, if the function throws, isn't synchronous, or returns params
+     * that don't fit the mutation.
+     */
+    const resolveParams = (
+      mutation: ReceivedMutation,
+    ): Effect.Effect<void, PrivilegedParamsError> =>
+      Effect.gen(function* () {
+        const resolve = mutation.resolveParams;
+        if (resolve === undefined) return;
+        delete mutation.resolveParams;
+        const result = yield* Effect.try({
+          try: () => resolve(state),
+          catch: (cause) =>
+            new PrivilegedParamsError({ mutation: mutation.name, cause }),
+        });
+        if (
+          typeof (result as PromiseLike<unknown> | undefined)?.then ===
+          "function"
+        ) {
+          return yield* new PrivilegedParamsError({
+            mutation: mutation.name,
+            cause: new Error(
+              "A privileged mutation's params function must return its params synchronously, not a promise",
+            ),
+          });
+        }
+        mutation.params = yield* Schema.decodeUnknownEffect(
+          privilegedParamsSchemas.get(mutation.name)!,
+        )(structuredClone(result)).pipe(
+          Effect.mapError(
+            (cause) =>
+              new PrivilegedParamsError({ mutation: mutation.name, cause }),
+          ),
+        );
+      });
+
+    /**
+     * The privileged mutations that `mutation`'s trigger returns, to execute
+     * right after it. A trigger that throws or returns something other than
+     * an array is logged and fires nothing, and an entry that names no
+     * privileged mutation is logged and skipped, so a broken trigger never
+     * stops a batch.
+     */
+    const fireTrigger = (
+      mutation: AcceptedMutation,
+    ): Effect.Effect<ReceivedMutation[]> =>
+      Effect.gen(function* () {
+        const trigger = app.triggers.get(mutation.name);
+        if (trigger === undefined) return [];
+        const log = (message: string, cause?: unknown) =>
+          Effect.logError(message, cause).pipe(
+            Effect.annotateLogs({ trigger: mutation.name }),
+          );
+        const result = yield* Effect.result(
+          Effect.try({
+            try: () =>
+              trigger({
+                state,
+                mutation: structuredClone(mutationToEvent(mutation)),
+              }),
+            catch: (cause) => cause,
+          }),
+        );
+        if (Result.isFailure(result)) {
+          yield* log("Failed trigger", result.failure);
+          return [];
+        }
+        if (!Array.isArray(result.success)) {
+          yield* log(
+            "A trigger must return an array of privileged mutations synchronously",
+          );
+          return [];
+        }
+        const triggered: ReceivedMutation[] = [];
+        for (const entry of result.success as unknown[]) {
+          const { name, params } = (entry ?? {}) as {
+            name?: unknown;
+            params?: unknown;
+          };
+          if (!isPrivilegedMutationName(name)) {
+            yield* log(
+              `A trigger returned ${String(name)}, which is not a privileged mutation`,
+            );
+            continue;
+          }
+          // Params, static or a function of state, are checked just before
+          // the mutation executes, like a function's from `executePrivileged`.
+          triggered.push({
+            name,
+            params: undefined,
+            authorization: undefined,
+            resolveParams:
+              typeof params === "function"
+                ? (params as (state: unknown) => unknown)
+                : () => params,
+            status: "received",
+            config: app.mutations[name]!,
+          });
+        }
+        return triggered;
+      });
+
     const executeMutation = (
       mutation: ReceivedMutation,
       newPreimages: Hex.Hex[],
@@ -1234,6 +1390,7 @@ export function createTypewriterEffect<
     ) =>
       Effect.gen(function* () {
         const { timestamp } = block;
+        yield* resolveParams(mutation);
         const fromExecutionHash = yield* readExecutionHash;
         const calldata = yield* encodeMutation(
           mutation,
@@ -1368,30 +1525,59 @@ export function createTypewriterEffect<
         // Each call is answered once the group commits, rejected or not, with
         // its event, so a crash before then leaves the call unanswered.
         const replies: Effect.Effect<void>[] = [];
-        for (const { mutation, reply } of received) {
-          const result = yield* Effect.result(
-            executeMutation(mutation, newPreimages, block, again),
-          );
-          if (Result.isFailure(result)) {
-            if (result.failure._tag === "SchedulerCredentialError") {
-              return yield* result.failure;
+        const run = (
+          mutation: ReceivedMutation,
+          reply:
+            | Deferred.Deferred<AcceptedMutation, ExecuteMutationError>
+            | undefined,
+        ) =>
+          Effect.gen(function* () {
+            const result = yield* Effect.result(
+              executeMutation(mutation, newPreimages, block, again),
+            );
+            if (Result.isFailure(result)) {
+              if (result.failure._tag === "SchedulerCredentialError") {
+                return yield* result.failure;
+              }
+              outcomes.push(updateMutationToRejected(mutation, result.failure));
+              if (reply) {
+                replies.push(
+                  Deferred.fail(reply, result.failure).pipe(Effect.asVoid),
+                );
+              }
+              return undefined;
             }
-            outcomes.push(updateMutationToRejected(mutation, result.failure));
+            accepted.push(result.success);
+            outcomes.push(result.success.mutation);
             if (reply) {
               replies.push(
-                Deferred.fail(reply, result.failure).pipe(Effect.asVoid),
+                Deferred.succeed(reply, result.success.mutation).pipe(
+                  Effect.asVoid,
+                ),
               );
             }
-            continue;
-          }
-          accepted.push(result.success);
-          outcomes.push(result.success.mutation);
-          if (reply) {
-            replies.push(
-              Deferred.succeed(reply, result.success.mutation).pipe(
-                Effect.asVoid,
-              ),
-            );
+            return result.success.mutation;
+          });
+        for (const { mutation, reply } of received) {
+          const acceptedMutation = yield* run(mutation, reply);
+          // A mutation executing again already has its triggered mutations
+          // among those executing again.
+          if (acceptedMutation === undefined || again !== undefined) continue;
+          // Triggered mutations don't fire triggers.
+          for (const triggered of yield* fireTrigger(acceptedMutation)) {
+            const result = yield* run(triggered, undefined);
+            if (result === undefined) {
+              const rejected = outcomes.at(-1) as RejectedMutation;
+              yield* Effect.logWarning(
+                "Rejected triggered mutation",
+                rejected.error,
+              ).pipe(
+                Effect.annotateLogs({
+                  trigger: acceptedMutation.name,
+                  mutation: triggered.name,
+                }),
+              );
+            }
           }
         }
         const forced: (Execution & { queueIndex: bigint })[] = [];
@@ -2390,6 +2576,19 @@ export function createTypewriterEffect<
         if (!isPrivilegedMutationName(name)) {
           return yield* new UnknownMutationError({ mutation: name });
         }
+        // A function of state computes the params just before the mutation
+        // executes, so it has no params, and no `received` event, until then.
+        if (typeof params === "function") {
+          const runtimeMutation: ReceivedMutation = {
+            name,
+            params: undefined,
+            authorization: undefined,
+            resolveParams: params as (state: unknown) => unknown,
+            status: "received",
+            config: app.mutations[name]!,
+          };
+          return yield* receiveMutation(runtimeMutation, false);
+        }
         const decodedParams = yield* Schema.decodeUnknownEffect(
           privilegedParamsSchemas.get(name)!,
         )(structuredClone(params)).pipe(
@@ -2411,7 +2610,10 @@ export function createTypewriterEffect<
     }
 
     /** Queues a received mutation for the accept worker. */
-    function receiveMutation(runtimeMutation: ReceivedMutation) {
+    function receiveMutation(
+      runtimeMutation: ReceivedMutation,
+      emitReceived = true,
+    ) {
       return Effect.gen(function* () {
         yield* Effect.logDebug("Received mutation").pipe(
           Effect.annotateLogs({
@@ -2420,7 +2622,7 @@ export function createTypewriterEffect<
           }),
         );
 
-        yield* emitMutation(runtimeMutation);
+        if (emitReceived) yield* emitMutation(runtimeMutation);
         const reply = yield* Deferred.make<
           AcceptedMutation,
           ExecuteMutationError

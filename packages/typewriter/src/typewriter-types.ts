@@ -129,6 +129,11 @@ type MutationBase = {
   params: unknown;
   /** `undefined` for a privileged mutation, which has no account or signature. */
   authorization: Authorization | undefined;
+  /**
+   * For a privileged mutation submitted with a function of state: computes
+   * `params` from the state it executes against, just before it executes.
+   */
+  resolveParams?: (state: unknown) => unknown;
   config: ResolvedTypewriterMutationConfig;
 };
 
@@ -217,7 +222,7 @@ export type LandedSettlement = SettlementBase &
 export type RuntimeSettlement = SentSettlement | LandedSettlement;
 
 /** Fields of a runtime mutation that listeners never see. */
-type RuntimeOnlyField = "config";
+type RuntimeOnlyField = "config" | "resolveParams";
 
 type ToMutationEvent<
   mutation,
