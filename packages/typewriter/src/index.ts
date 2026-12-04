@@ -5,7 +5,9 @@ import {
   createTypewriterApp,
   type MutationConfig,
   type MutationsConfig,
+  type PrivilegedMutationName,
   type SequencingConfig,
+  type SignedMutationName,
   type StorageConfig,
   type TypewriterConfig,
   validateConfig,
@@ -24,6 +26,7 @@ import type {
   BlockListener,
   MutationListener,
   On,
+  PrivilegedMutationParams,
   TypewriterMutationInput,
 } from "./typewriter-types";
 
@@ -34,10 +37,21 @@ export type Typewriter<
   sequencingConfig extends SequencingConfig = SequencingConfig,
 > = Omit<
   TypewriterEffect<storageConfig, mutationsConfig, sequencingConfig>,
-  "execute" | "on" | "program"
+  "execute" | "executePrivileged" | "on" | "program"
 > & {
-  execute: <const name extends keyof mutationsConfig & string>(
+  execute: <const name extends SignedMutationName<mutationsConfig>>(
     submitted: TypewriterMutationInput<mutationsConfig, name>,
+  ) => Promise<void>;
+  /**
+   * Executes a privileged mutation as the scheduler, with no account or
+   * signature: the scheduler's authority over the app. Only call it from your
+   * own trusted code, never with input a client chose.
+   */
+  executePrivileged: <
+    const name extends PrivilegedMutationName<mutationsConfig>,
+  >(
+    name: name,
+    params: PrivilegedMutationParams<mutationsConfig, name>,
   ) => Promise<void>;
   on: On<sequencingConfig, mutationsConfig, () => void>;
 };
@@ -207,6 +221,13 @@ export function createTypewriter<
           typewriter.execute(submitted).pipe(Effect.provide(services)),
         )) as Result["execute"];
 
+      const executePrivileged = ((name: string, params: unknown) =>
+        Effect.runPromise(
+          typewriter
+            .executePrivileged(name as never, params as never)
+            .pipe(Effect.provide(services)),
+        )) as Result["executePrivileged"];
+
       const on = ((
         event: "mutation" | "batch" | "block",
         cb:
@@ -230,6 +251,7 @@ export function createTypewriter<
         address: typewriter.address,
         isNewDeployment: typewriter.isNewDeployment,
         execute,
+        executePrivileged,
         on,
       } as Result);
 

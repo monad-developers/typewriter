@@ -35,6 +35,7 @@ import {
     SchedulerRoleDenied,
     Typewriter,
     UnknownMutation,
+    UnknownPrivilegedMutation,
     verifyChallenge,
     verifySignature
 } from "typewriter/Typewriter.sol";
@@ -68,8 +69,11 @@ struct SetValue {
 contract NativeAccountHarness is Typewriter {
     uint8 constant SET_VALUE_MUTATION = 0;
 
+    uint8 constant SET_PRICE_PRIVILEGED_MUTATION = 0;
+
     uint256 public value;
     bytes32 public lastAccountID;
+    uint256 public price;
 
     constructor(SchedulerCredential[] memory schedulerCredentials) Typewriter(schedulerCredentials) {}
 
@@ -78,6 +82,11 @@ contract NativeAccountHarness is Typewriter {
         SetValue memory setValue = abi.decode(mutationData, (SetValue));
         value = setValue.value;
         lastAccountID = accountID;
+    }
+
+    function dispatchPrivileged(uint8 mutation, bytes memory mutationData) internal override {
+        if (mutation != SET_PRICE_PRIVILEGED_MUTATION) revert UnknownPrivilegedMutation(mutation);
+        price = abi.decode(mutationData, (uint256));
     }
 
     function domainSeparator() external view returns (bytes32) {
@@ -570,6 +579,63 @@ contract AccountTest {
         require(nativeHarness.nonce(accountID, 0) == 1, "queued nonce");
     }
 
+    function test_privileged_dispatchesWithoutAnAccount() external {
+        Typewriter.Batch memory batch = _privilegedBatch(0, abi.encode(uint256(42)));
+        bytes32 toExecutionHash = _accumulate(nativeHarness.executionHash(), batch);
+        vm.expectEmit(address(nativeHarness));
+        emit Typewriter.Settled(toExecutionHash);
+        _settle(batch, EXECUTOR_ID, EXECUTOR_PK);
+        require(nativeHarness.price() == 42, "privileged dispatch");
+        require(nativeHarness.lastAccountID() == bytes32(0), "no account dispatch");
+    }
+
+    function test_privileged_runsInBatchOrderWithSignedMutations() external {
+        bytes32 accountID = _createNativeAccount(SECP256K1_PK);
+        SetValue memory setValue = SetValue({value: 7});
+        Authorization memory authorization =
+            _signNativeAuthorization(accountID, 0, 0, 0, 0, abi.encode(setValue), SECP256K1_PK);
+        Typewriter.Batch memory batch;
+        batch.mutations = new uint8[](2);
+        batch.mutationData = new bytes[](2);
+        batch.authorizationData = new bytes[](2);
+        batch.mutationData[0] = abi.encode(uint256(9));
+        batch.mutationData[1] = abi.encode(setValue);
+        batch.authorizationData[1] = abi.encode(authorization);
+        _settle(batch, EXECUTOR_ID, EXECUTOR_PK);
+        require(nativeHarness.price() == 9, "privileged dispatch");
+        require(nativeHarness.value() == 7, "signed dispatch");
+        require(nativeHarness.lastAccountID() == accountID, "signed account");
+    }
+
+    function test_privileged_rejectsUnknownMutation() external {
+        _expectSettleRevert(
+            _privilegedBatch(1, abi.encode(uint256(42))),
+            EXECUTOR_ID,
+            EXECUTOR_PK,
+            abi.encodeWithSelector(UnknownPrivilegedMutation.selector, uint8(1))
+        );
+    }
+
+    function test_privileged_needsTheSchedulerAuthorization() external {
+        _expectSettleRevert(
+            _privilegedBatch(0, abi.encode(uint256(42))),
+            EXECUTOR_ID,
+            NEW_PK,
+            abi.encodeWithSelector(InvalidSignature.selector, KeyType.Secp256k1)
+        );
+        require(nativeHarness.price() == 0, "unauthorized privileged dispatch");
+    }
+
+    function test_privileged_cannotBeEnqueued() external {
+        (bool ok, bytes memory ret) =
+            address(nativeHarness).call(abi.encodeCall(nativeHarness.enqueue, (0, abi.encode(uint256(42)), "")));
+        require(!ok, "expected enqueue to revert");
+        require(
+            keccak256(ret) == keccak256(abi.encodeWithSelector(Typewriter.PrivilegedMutationNotForceable.selector)),
+            "wrong revert"
+        );
+    }
+
     function test_execute_rejectsAnotherExecutionHash() external {
         bytes32 executionHash = nativeHarness.executionHash();
         bytes32 other = keccak256("other");
@@ -1006,6 +1072,18 @@ contract AccountTest {
         batch.mutations[0] = mutation;
         batch.mutationData[0] = mutationData;
         batch.authorizationData[0] = abi.encode(authorization);
+    }
+
+    function _privilegedBatch(uint8 mutation, bytes memory mutationData)
+        internal
+        pure
+        returns (Typewriter.Batch memory batch)
+    {
+        batch.mutations = new uint8[](1);
+        batch.mutationData = new bytes[](1);
+        batch.authorizationData = new bytes[](1);
+        batch.mutations[0] = mutation;
+        batch.mutationData[0] = mutationData;
     }
 
     function _emptyBatch() internal pure returns (Typewriter.Batch memory batch) {}

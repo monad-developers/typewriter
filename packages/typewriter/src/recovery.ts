@@ -42,19 +42,28 @@ export function decodeSettlement(
 ): DecodedSettlement {
   const [fromExecutionHash, timestamp, batch, queueIndexes] =
     AbiFunction.decodeData(EXECUTE_FUNCTION, calldata);
-  const names = new Map(
-    Object.entries(app.mutations).map(([name, { id }]) => [id, name]),
+  // Privileged mutations, whose authorization data is empty, have their own
+  // ID space.
+  const names = new Map<string, string>(
+    Object.entries(app.mutations).map(([name, { id, privileged }]) => [
+      `${privileged === true}:${id}`,
+      name,
+    ]),
   );
   return {
     fromExecutionHash,
     timestamp: BigInt(timestamp),
     mutations: batch.mutations.map((id, i) => {
-      const name = names.get(id)!;
+      const authorizationData = batch.authorizationData[i]!;
+      const privileged = authorizationData === "0x";
+      const name = names.get(`${privileged}:${id}`)!;
       const config = app.mutations[name]!;
       return {
         name,
         params: decodeMutationCalldata(config, batch.mutationData[i]!).params,
-        authorization: decodeAuthorizationCalldata(batch.authorizationData[i]!),
+        authorization: privileged
+          ? undefined
+          : decodeAuthorizationCalldata(authorizationData),
         config,
         status: "received",
       } as ReceivedMutation;

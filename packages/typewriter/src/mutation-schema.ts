@@ -44,6 +44,14 @@ export function executeInputSchema<
   }) as never;
 }
 
+/**
+ * The schema of a privileged mutation's params, as `executePrivileged` takes
+ * them: each decimal string decodes to a bigint.
+ */
+export function privilegedParamsSchema(params: readonly AbiParameter[]): Codec {
+  return tupleSchema(params);
+}
+
 type TypewriterMutationFields<
   name extends string,
   params extends readonly AbiParameter[],

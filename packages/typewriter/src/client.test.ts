@@ -24,6 +24,7 @@ const manifest = {
     },
     ...BUILTIN_MUTATIONS,
   },
+  privilegedMutations: {},
 } as const;
 
 test("signs a generic authorization over the exact mutation calldata encoding", async () => {

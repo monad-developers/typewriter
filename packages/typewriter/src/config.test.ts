@@ -131,7 +131,86 @@ test("createTypewriterApp names the deployment and its schema from the config, a
     address: ADDRESS,
     deployment: "app_1",
     mutations: MUTATIONS,
+    privilegedMutations: {},
   });
+});
+
+const PRIVILEGED_MUTATIONS = {
+  ...MUTATIONS,
+  SetPrice: {
+    id: 0,
+    params: [{ name: "price", type: "uint256" }],
+    privileged: true,
+  },
+} as const;
+
+test("deployedApp lists privileged mutations apart, in their own ID space", () => {
+  const app = createTypewriterApp({
+    ...SOLIDITY_APP,
+    mutations: PRIVILEGED_MUTATIONS,
+    config: {
+      ...publicConfig,
+      sequencing: { order: "batch", batchOrder: ["SetPrice", "Ping"] },
+    },
+  });
+
+  expect(deployedApp(app, ADDRESS).manifest).toEqual({
+    chainId: 1,
+    address: ADDRESS,
+    deployment: "app_1",
+    mutations: MUTATIONS,
+    privilegedMutations: {
+      SetPrice: { id: 0, params: [{ name: "price", type: "uint256" }] },
+    },
+  });
+  expect(app.sequencing).toMatchObject({
+    batchOrder: [
+      "CreateAccount",
+      "AddCredential",
+      "RemoveCredential",
+      "SetPrice",
+      "Ping",
+    ],
+  });
+  expect(Object.keys(app.mutationSchema)).toContain("setprice_mutations");
+});
+
+test("createTypewriterApp rejects a privileged mutation ID used twice", () => {
+  expect(() =>
+    createTypewriterApp({
+      ...SOLIDITY_APP,
+      mutations: {
+        ...PRIVILEGED_MUTATIONS,
+        Halt: { id: 0, params: [], privileged: true },
+      },
+      config: publicConfig,
+    }),
+  ).toThrow("Privileged mutation Halt reuses privileged mutation ID 0");
+});
+
+test("Typewriter executes privileged mutations only with executePrivileged", () => {
+  const app = createTypewriterTest<
+    typeof STORAGE_LAYOUT,
+    typeof PRIVILEGED_MUTATIONS
+  >();
+  type Input = Parameters<typeof app.execute>[0];
+
+  expectTypeOf<Input["mutation"]["name"]>().toEqualTypeOf<
+    "Ping" | "CreateAccount" | "AddCredential" | "RemoveCredential"
+  >();
+  expectTypeOf<
+    Parameters<typeof app.executePrivileged>[0]
+  >().toEqualTypeOf<"SetPrice">();
+  expectTypeOf<
+    (typeof app.manifest.privilegedMutations)["SetPrice"]["id"]
+  >().toEqualTypeOf<0>();
+  expectTypeOf<keyof typeof app.manifest.mutations>().toEqualTypeOf<
+    "Ping" | "CreateAccount" | "AddCredential" | "RemoveCredential"
+  >();
+
+  expectTypeOf<
+    Parameters<typeof app.executePrivileged<"SetPrice">>[1]
+  >().toEqualTypeOf<{ price: bigint | string }>();
 });
 
 test("validateConfig lists every missing network field outside dev", () => {
