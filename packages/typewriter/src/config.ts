@@ -26,8 +26,30 @@ export class ConfigError extends Data.TaggedError("ConfigError")<{
 export type StorageConfig = StorageLayout;
 export type MutationConfig = {
   params: readonly AbiParameter[];
+  /**
+   * A member of the app's `enum PrivilegedMutation`: it has no account or
+   * signature, only the scheduler submits it, with `executePrivileged`, and
+   * its ID is in the privileged mutations' own ID space.
+   */
+  privileged?: boolean;
 };
 export type MutationsConfig = { [name: string]: MutationConfig };
+
+/** The names of `mutationsConfig`'s privileged mutations. */
+export type PrivilegedMutationName<mutationsConfig extends MutationsConfig> = {
+  [name in keyof mutationsConfig & string]: mutationsConfig[name] extends {
+    readonly privileged: true;
+  }
+    ? name
+    : never;
+}[keyof mutationsConfig & string];
+
+/** The names of `mutationsConfig`'s mutations that accounts sign. */
+export type SignedMutationName<mutationsConfig extends MutationsConfig> =
+  Exclude<
+    keyof mutationsConfig & string,
+    PrivilegedMutationName<mutationsConfig>
+  >;
 export type SequencingConfig = "fifo" | "batch";
 
 export type AbiParametersToValue<params extends readonly AbiParameter[]> =
@@ -56,16 +78,26 @@ export type TypewriterManifest<
    * random `typewriter_dev_<random>`.
    */
   deployment: string;
+  /** The mutations accounts sign. */
   mutations: {
-    [name in keyof mutationsConfig]: {
-      id: mutationsConfig[name] extends {
-        id: infer id extends number;
-      }
-        ? id
-        : number;
-      params: mutationsConfig[name]["params"];
-    };
+    [name in SignedMutationName<mutationsConfig>]: ManifestMutation<
+      mutationsConfig[name]
+    >;
   };
+  /**
+   * The privileged mutations, which only the scheduler submits. Their IDs are
+   * their own ID space, apart from `mutations`'.
+   */
+  privilegedMutations: {
+    [name in PrivilegedMutationName<mutationsConfig>]: ManifestMutation<
+      mutationsConfig[name]
+    >;
+  };
+};
+
+type ManifestMutation<mutationConfig extends MutationConfig> = {
+  id: mutationConfig extends { id: infer id extends number } ? id : number;
+  params: mutationConfig["params"];
 };
 
 export type TypewriterSequencingConfig<
@@ -145,6 +177,19 @@ export type TypewriterConfig<
   sequencing?: TypewriterSequencingConfig<sequencingConfig>;
 };
 
+/**
+ * A trigger as the runtime calls it: with the app's `state` and the accepted
+ * mutation's event, returning the privileged mutations to execute next.
+ */
+export type RuntimeTrigger = (args: {
+  state: unknown;
+  mutation: unknown;
+}) => readonly { name: string; params: unknown }[];
+
+export type RuntimeTriggers = {
+  readonly [name: string]: RuntimeTrigger | undefined;
+};
+
 /** The Anvil that `dev` mode started, which fills in the chain fields. */
 export type DevChain = {
   /** Anvil's first account: the deployment's root, scheduler, and relayer. */
@@ -207,6 +252,8 @@ export type TypewriterApp = {
         batchIntervalMs: number;
         batchOrder: string[];
       };
+  /** `config.triggers`, by the name of the mutation that fires each. */
+  triggers: Map<string, RuntimeTrigger>;
 };
 
 /** A `TypewriterApp` with its deployment's address resolved. */
@@ -227,14 +274,24 @@ export function deployedApp(
       chainId: app.chainId,
       address,
       deployment: app.deployment,
-      mutations: Object.fromEntries(
-        Object.entries(app.mutations).map(([name, mutation]) => [
-          name,
-          { id: mutation.id, params: mutation.params },
-        ]),
-      ),
+      mutations: manifestMutations(app.mutations, false),
+      privilegedMutations: manifestMutations(app.mutations, true),
     },
   };
+}
+
+function manifestMutations(
+  mutations: { readonly [name: string]: ResolvedTypewriterMutationConfig },
+  privileged: boolean,
+) {
+  return Object.fromEntries(
+    Object.entries(mutations)
+      .filter(([, mutation]) => (mutation.privileged === true) === privileged)
+      .map(([name, mutation]) => [
+        name,
+        { id: mutation.id, params: mutation.params },
+      ]),
+  );
 }
 
 /** Postgres truncates longer identifiers. */
@@ -330,8 +387,12 @@ export function validateConfig(config: TypewriterConfig): void {
 function validateMutationDefinitions(mutations: {
   readonly [name: string]: ResolvedTypewriterMutationConfig;
 }): void {
+  // Privileged mutations have their own ID space.
   const mutationIDs = new Set<number>();
+  const privilegedMutationIDs = new Set<number>();
   for (const [name, mutation] of Object.entries(mutations)) {
+    const privileged = mutation.privileged === true;
+    const ids = privileged ? privilegedMutationIDs : mutationIDs;
     if (
       !Number.isSafeInteger(mutation.id) ||
       mutation.id < 0 ||
@@ -341,12 +402,13 @@ function validateMutationDefinitions(mutations: {
         message: `Mutation ${name} has ID ${mutation.id}; mutation IDs must be uint8s`,
       });
     }
-    if (mutationIDs.has(mutation.id)) {
+    if (ids.has(mutation.id)) {
       throw new ConfigError({
-        message: `Mutation ${name} reuses mutation ID ${mutation.id}`,
+        message: `${privileged ? "Privileged mutation" : "Mutation"} ${name} reuses ${privileged ? "privileged " : ""}mutation ID ${mutation.id}`,
       });
     }
     if (
+      !privileged &&
       !Object.hasOwn(BUILTIN_MUTATIONS, name) &&
       mutation.id >= FIRST_BUILTIN_MUTATION_ID
     ) {
@@ -354,12 +416,16 @@ function validateMutationDefinitions(mutations: {
         message: `Mutation ${name} has reserved mutation ID ${mutation.id}; app mutation IDs must be below ${FIRST_BUILTIN_MUTATION_ID}`,
       });
     }
-    mutationIDs.add(mutation.id);
+    ids.add(mutation.id);
   }
 
   for (const [name, builtin] of Object.entries(BUILTIN_MUTATIONS)) {
     const mutation = mutations[name];
-    if (mutation === undefined || mutation.id !== builtin.id) {
+    if (
+      mutation === undefined ||
+      mutation.id !== builtin.id ||
+      mutation.privileged === true
+    ) {
       throw new ConfigError({
         message: `Could not find built-in mutation ${name} with ID ${builtin.id}`,
       });
@@ -368,6 +434,28 @@ function validateMutationDefinitions(mutations: {
 }
 
 /** `batchOrder` after the built-in mutations, which always come first. */
+function resolveTriggers(
+  triggers: RuntimeTriggers,
+  mutations: { readonly [name: string]: ResolvedTypewriterMutationConfig },
+): Map<string, RuntimeTrigger> {
+  const resolved = new Map<string, RuntimeTrigger>();
+  for (const [name, trigger] of Object.entries(triggers)) {
+    if (trigger === undefined) continue;
+    if (!Object.hasOwn(mutations, name)) {
+      throw new ConfigError({
+        message: `config.triggers names ${name}, which is not a mutation`,
+      });
+    }
+    if (typeof trigger !== "function") {
+      throw new ConfigError({
+        message: `config.triggers.${name} must be a function`,
+      });
+    }
+    resolved.set(name, trigger);
+  }
+  return resolved;
+}
+
 function resolveBatchOrder(
   batchOrder: readonly string[],
   mutations: { readonly [name: string]: ResolvedTypewriterMutationConfig },
@@ -387,7 +475,11 @@ function resolveBatchOrder(
 }
 
 export function createTypewriterApp(params: {
-  config: TypewriterConfig;
+  /**
+   * `triggers` runs privileged mutations right after a mutation is accepted,
+   * keyed by that mutation's name. `createTypewriter` types each one.
+   */
+  config: TypewriterConfig & { triggers?: RuntimeTriggers };
   contractName: string;
   abi: Abi;
   /** Creation bytecode, without constructor arguments. */
@@ -449,6 +541,7 @@ export function createTypewriterApp(params: {
           ),
         }
       : { order: "fifo" as const };
+  const triggers = resolveTriggers(config.triggers ?? {}, mutations);
 
   return {
     dev,
@@ -471,5 +564,6 @@ export function createTypewriterApp(params: {
     blockPollingIntervalMs:
       config.blockPollingIntervalMs ?? DEFAULT_BLOCK_POLLING_INTERVAL_MS,
     sequencing,
+    triggers,
   };
 }

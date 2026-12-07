@@ -5,9 +5,13 @@ import type {
   AbiParametersToValue,
   MutationConfig,
   MutationsConfig,
+  PrivilegedMutationName,
   ResolvedTypewriterMutationConfig,
   SequencingConfig,
+  SignedMutationName,
+  StorageConfig,
 } from "./config";
+import type { StorageRootProperty } from "./typewriter";
 import type { KeyType, SchedulerRole } from "./typewriter-constants";
 import type { ExecuteMutationError } from "./typewriter-errors";
 
@@ -92,9 +96,10 @@ export type TypewriterMutation<
 
 export type TypewriterMutationInput<
   mutationsConfig extends Record<string, MutationConfig>,
-  name extends keyof mutationsConfig & string = keyof mutationsConfig & string,
+  name extends
+    SignedMutationName<mutationsConfig> = SignedMutationName<mutationsConfig>,
 > = {
-  [name in keyof mutationsConfig & string]: {
+  [name in SignedMutationName<mutationsConfig>]: {
     /** The mutation as it was signed. */
     mutation: {
       name: name;
@@ -104,6 +109,12 @@ export type TypewriterMutationInput<
     signature: Hex.Hex;
   };
 }[name];
+
+/** The params `executePrivileged` takes for the privileged mutation `name`. */
+export type PrivilegedMutationParams<
+  mutationsConfig extends Record<string, MutationConfig>,
+  name extends PrivilegedMutationName<mutationsConfig>,
+> = ExecuteInput<MutationParamsForName<name, mutationsConfig[name]>>;
 
 export type MutationStatus =
   | "received"
@@ -118,7 +129,13 @@ export type BlockStatus = "included" | "finalized" | "removed";
 type MutationBase = {
   name: string;
   params: unknown;
-  authorization: Authorization;
+  /** `undefined` for a privileged mutation, which has no account or signature. */
+  authorization: Authorization | undefined;
+  /**
+   * For a privileged mutation submitted with a function of state: computes
+   * `params` from the state it executes against, just before it executes.
+   */
+  resolveParams?: (state: unknown) => unknown;
   config: ResolvedTypewriterMutationConfig;
 };
 
@@ -207,17 +224,31 @@ export type LandedSettlement = SettlementBase &
 export type RuntimeSettlement = SentSettlement | LandedSettlement;
 
 /** Fields of a runtime mutation that listeners never see. */
-type RuntimeOnlyField = "config";
+type RuntimeOnlyField = "config" | "resolveParams";
 
 type ToMutationEvent<
   mutation,
   name extends string,
   params,
+  privileged extends boolean,
 > = mutation extends unknown
-  ? Omit<mutation, RuntimeOnlyField | "name" | "params"> & {
-      name: name;
-      params: params;
-    }
+  ? privileged extends true
+    ? Omit<mutation, RuntimeOnlyField | "name" | "params" | "authorization"> & {
+        name: name;
+        /**
+         * `undefined` on a rejection of a mutation whose params were a
+         * function of state that failed before returning them.
+         */
+        params: mutation extends { status: "rejected" }
+          ? params | undefined
+          : params;
+        authorization: undefined;
+      }
+    : Omit<mutation, RuntimeOnlyField | "name" | "params" | "authorization"> & {
+        name: name;
+        params: params;
+        authorization: Authorization;
+      }
   : never;
 
 export type MutationEvent<
@@ -226,7 +257,8 @@ export type MutationEvent<
   [name in keyof mutationsConfig & string]: ToMutationEvent<
     RuntimeMutation,
     name,
-    MutationParamsForName<name, mutationsConfig[name]>
+    MutationParamsForName<name, mutationsConfig[name]>,
+    mutationsConfig[name] extends { readonly privileged: true } ? true : false
   >;
 }[keyof mutationsConfig & string];
 
@@ -300,3 +332,52 @@ export type On<
 } & ([sequence] extends ["fifo"]
   ? unknown
   : (event: "batch", cb: BatchListener<mutationsConfig>) => unsubscribe);
+
+/**
+ * A privileged mutation's params, or a synchronous function that computes
+ * them from the app's `state` just before the mutation executes, after every
+ * execution before it in its batch.
+ */
+export type PrivilegedMutationParamsInput<
+  storageConfig extends StorageConfig,
+  mutationsConfig extends MutationsConfig,
+  name extends PrivilegedMutationName<mutationsConfig>,
+> =
+  | PrivilegedMutationParams<mutationsConfig, name>
+  | ((
+      state: StorageRootProperty<storageConfig, "state">,
+    ) => PrivilegedMutationParams<mutationsConfig, name>);
+
+/** A privileged mutation that a trigger returns, to execute next. */
+export type TriggeredMutation<
+  storageConfig extends StorageConfig,
+  mutationsConfig extends MutationsConfig,
+> = {
+  [name in PrivilegedMutationName<mutationsConfig>]: {
+    name: name;
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>;
+  };
+}[PrivilegedMutationName<mutationsConfig>];
+
+/**
+ * Privileged mutations to execute right after a mutation is accepted, keyed
+ * by that mutation's name. Each trigger gets the app's `state`, which already
+ * holds the accepted mutation's writes, and the accepted mutation's event. The
+ * mutations it returns execute next, in order, before anything else in the
+ * batch, and don't fire triggers themselves. A trigger is synchronous and
+ * holds up the batch while it runs, so keep it cheap. One that throws is
+ * logged and fires nothing, and a returned mutation that is rejected is
+ * logged and dropped.
+ */
+export type TypewriterTriggers<
+  storageConfig extends StorageConfig = StorageConfig,
+  mutationsConfig extends MutationsConfig = MutationsConfig,
+> = {
+  [name in keyof mutationsConfig & string]?: (args: {
+    state: StorageRootProperty<storageConfig, "state">;
+    mutation: Extract<
+      MutationEvent<mutationsConfig>,
+      { name: name; status: "accepted" }
+    >;
+  }) => readonly TriggeredMutation<storageConfig, mutationsConfig>[];
+};

@@ -308,14 +308,27 @@ export function encodeEnqueueCalldata(args: {
   ]);
 }
 
+/**
+ * A batch entry's authorization data: the encoded authorization, or none for a
+ * privileged mutation, which the contract reads as `PrivilegedMutation` ID
+ * `config.id` that the settlement's scheduler authorization authorizes.
+ */
+export function encodeMutationAuthorization(
+  mutation: EncodableMutation,
+): Hex.Hex {
+  if (mutation.config.privileged === true) return "0x";
+  if (mutation.authorization === undefined) {
+    throw new Error("A mutation that isn't privileged needs an authorization");
+  }
+  return encodeAuthorizationCalldata(mutation.authorization);
+}
+
 export function encodeBatchArg(
   mutations: readonly EncodableMutation[],
 ): BatchArg {
   return {
     mutations: mutations.map((mutation) => mutation.config.id),
     mutationData: mutations.map((m) => encodeMutationCalldata(m)),
-    authorizationData: mutations.map((mutation) =>
-      encodeAuthorizationCalldata(mutation.authorization),
-    ),
+    authorizationData: mutations.map(encodeMutationAuthorization),
   };
 }

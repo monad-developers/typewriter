@@ -5,7 +5,10 @@ import {
   createTypewriterApp,
   type MutationConfig,
   type MutationsConfig,
+  type PrivilegedMutationName,
+  type RuntimeTriggers,
   type SequencingConfig,
+  type SignedMutationName,
   type StorageConfig,
   type TypewriterConfig,
   validateConfig,
@@ -24,7 +27,9 @@ import type {
   BlockListener,
   MutationListener,
   On,
+  PrivilegedMutationParamsInput,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./typewriter-types";
 
 /** A `TypewriterEffect` with Promise and callback APIs, already running. */
@@ -34,10 +39,21 @@ export type Typewriter<
   sequencingConfig extends SequencingConfig = SequencingConfig,
 > = Omit<
   TypewriterEffect<storageConfig, mutationsConfig, sequencingConfig>,
-  "execute" | "on" | "program"
+  "execute" | "executePrivileged" | "on" | "program"
 > & {
-  execute: <const name extends keyof mutationsConfig & string>(
+  execute: <const name extends SignedMutationName<mutationsConfig>>(
     submitted: TypewriterMutationInput<mutationsConfig, name>,
+  ) => Promise<void>;
+  /**
+   * Executes a privileged mutation as the scheduler, with no account or
+   * signature: the scheduler's authority over the app. Only call it from your
+   * own trusted code, never with input a client chose.
+   */
+  executePrivileged: <
+    const name extends PrivilegedMutationName<mutationsConfig>,
+  >(
+    name: name,
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>,
   ) => Promise<void>;
   on: On<sequencingConfig, mutationsConfig, () => void>;
 };
@@ -85,6 +101,7 @@ export {
   MutationHaltedError,
   MutationRevertedError,
   MutationTooLargeError,
+  PrivilegedParamsError,
   type ProgramError,
   ProgramStoppedError,
   RelayerBalanceError,
@@ -108,10 +125,13 @@ export type {
   KeyType,
   MutationEvent,
   MutationStatus,
+  PrivilegedMutationParamsInput,
   RemoveCredentialParams,
   SchedulerCredential,
+  TriggeredMutation,
   TypewriterMutation,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./typewriter-types";
 export {
   UnrecoverableReorgError,
@@ -143,7 +163,12 @@ export function createTypewriter<
   const dev extends boolean = false,
 >(
   entrypoint: entrypoint,
-  config: TypewriterConfig<sequencingConfig, dev>,
+  config: TypewriterConfig<sequencingConfig, dev> & {
+    triggers?: TypewriterTriggers<
+      EntrypointStorageConfig<entrypoint>,
+      EntrypointMutationsConfig<entrypoint>
+    >;
+  },
 ): Promise<
   Typewriter<
     EntrypointStorageConfig<entrypoint>,
@@ -151,6 +176,10 @@ export function createTypewriter<
     sequencingConfig
   >
 > {
+  // The runtime calls each trigger with what its type promises.
+  const runtimeConfig = config as TypewriterConfig<sequencingConfig, dev> & {
+    triggers?: RuntimeTriggers;
+  };
   type Result = Typewriter<
     EntrypointStorageConfig<entrypoint>,
     EntrypointMutationsConfig<entrypoint>,
@@ -169,7 +198,7 @@ export function createTypewriter<
     Effect.gen(function* () {
       // Check the config before `dev` mode starts Anvil for it.
       yield* Effect.try({
-        try: () => validateConfig(config),
+        try: () => validateConfig(runtimeConfig),
         catch: (error) => error,
       });
       const solidityApp = yield* Effect.tryPromise({
@@ -178,7 +207,12 @@ export function createTypewriter<
       });
       const devChain = config.dev === true ? yield* startDevChain() : undefined;
       const app = yield* Effect.try({
-        try: () => createTypewriterApp({ config, ...solidityApp, devChain }),
+        try: () =>
+          createTypewriterApp({
+            config: runtimeConfig,
+            ...solidityApp,
+            devChain,
+          }),
         catch: (error) => error,
       });
       const [rpcUrl, ...rpcUrls] = app.rpcUrls;
@@ -207,6 +241,13 @@ export function createTypewriter<
           typewriter.execute(submitted).pipe(Effect.provide(services)),
         )) as Result["execute"];
 
+      const executePrivileged = ((name: string, params: unknown) =>
+        Effect.runPromise(
+          typewriter
+            .executePrivileged(name as never, params as never)
+            .pipe(Effect.provide(services)),
+        )) as Result["executePrivileged"];
+
       const on = ((
         event: "mutation" | "batch" | "block",
         cb:
@@ -230,6 +271,7 @@ export function createTypewriter<
         address: typewriter.address,
         isNewDeployment: typewriter.isNewDeployment,
         execute,
+        executePrivileged,
         on,
       } as Result);
 

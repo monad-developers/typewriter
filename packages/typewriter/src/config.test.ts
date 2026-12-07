@@ -18,6 +18,7 @@ import type {
   createTypewriter,
   Typewriter,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./index";
 import type { TypewriterSolidityEntrypoint } from "./sol-build";
 import { BUILTIN_MUTATIONS } from "./typewriter-constants";
@@ -131,7 +132,147 @@ test("createTypewriterApp names the deployment and its schema from the config, a
     address: ADDRESS,
     deployment: "app_1",
     mutations: MUTATIONS,
+    privilegedMutations: {},
   });
+});
+
+const PRIVILEGED_MUTATIONS = {
+  ...MUTATIONS,
+  SetPrice: {
+    id: 0,
+    params: [{ name: "price", type: "uint256" }],
+    privileged: true,
+  },
+} as const;
+
+test("deployedApp lists privileged mutations apart, in their own ID space", () => {
+  const app = createTypewriterApp({
+    ...SOLIDITY_APP,
+    mutations: PRIVILEGED_MUTATIONS,
+    config: {
+      ...publicConfig,
+      sequencing: { order: "batch", batchOrder: ["SetPrice", "Ping"] },
+    },
+  });
+
+  expect(deployedApp(app, ADDRESS).manifest).toEqual({
+    chainId: 1,
+    address: ADDRESS,
+    deployment: "app_1",
+    mutations: MUTATIONS,
+    privilegedMutations: {
+      SetPrice: { id: 0, params: [{ name: "price", type: "uint256" }] },
+    },
+  });
+  expect(app.sequencing).toMatchObject({
+    batchOrder: [
+      "CreateAccount",
+      "AddCredential",
+      "RemoveCredential",
+      "SetPrice",
+      "Ping",
+    ],
+  });
+  expect(Object.keys(app.mutationSchema)).toContain("setprice_mutations");
+});
+
+test("createTypewriterApp rejects a privileged mutation ID used twice", () => {
+  expect(() =>
+    createTypewriterApp({
+      ...SOLIDITY_APP,
+      mutations: {
+        ...PRIVILEGED_MUTATIONS,
+        Halt: { id: 0, params: [], privileged: true },
+      },
+      config: publicConfig,
+    }),
+  ).toThrow("Privileged mutation Halt reuses privileged mutation ID 0");
+});
+
+test("createTypewriterApp keeps each trigger by the mutation that fires it", () => {
+  const trigger = () => [];
+  const app = createTypewriterApp({
+    ...SOLIDITY_APP,
+    mutations: PRIVILEGED_MUTATIONS,
+    config: {
+      ...publicConfig,
+      triggers: { Ping: trigger, SetPrice: undefined },
+    },
+  });
+  expect([...app.triggers]).toEqual([["Ping", trigger]]);
+});
+
+test("createTypewriterApp rejects a trigger for no mutation, or one that is not a function", () => {
+  expect(() =>
+    createTypewriterApp({
+      ...SOLIDITY_APP,
+      mutations: PRIVILEGED_MUTATIONS,
+      config: { ...publicConfig, triggers: { Pong: () => [] } },
+    }),
+  ).toThrow("config.triggers names Pong, which is not a mutation");
+  expect(() =>
+    createTypewriterApp({
+      ...SOLIDITY_APP,
+      mutations: PRIVILEGED_MUTATIONS,
+      config: {
+        ...publicConfig,
+        triggers: { Ping: "SetPrice" as unknown as () => [] },
+      },
+    }),
+  ).toThrow("config.triggers.Ping must be a function");
+});
+
+test("TypewriterTriggers types each trigger by the mutation that fires it", () => {
+  type Triggers = TypewriterTriggers<
+    typeof STORAGE_LAYOUT,
+    typeof PRIVILEGED_MUTATIONS
+  >;
+  type PingTrigger = NonNullable<Triggers["Ping"]>;
+  type Args = Parameters<PingTrigger>[0];
+  type State = StorageView<typeof STORAGE_LAYOUT, false>["state"];
+  type Price = { price: bigint | string };
+
+  expectTypeOf<keyof Triggers>().toEqualTypeOf<
+    "Ping" | "SetPrice" | "CreateAccount" | "AddCredential" | "RemoveCredential"
+  >();
+  expectTypeOf<Args["state"]>().toEqualTypeOf<State>();
+  expectTypeOf<Args["mutation"]["name"]>().toEqualTypeOf<"Ping">();
+  expectTypeOf<Args["mutation"]["status"]>().toEqualTypeOf<"accepted">();
+  expectTypeOf<Args["mutation"]["params"]["amount"]>().toEqualTypeOf<bigint>();
+  expectTypeOf<ReturnType<PingTrigger>>().toEqualTypeOf<
+    readonly {
+      name: "SetPrice";
+      params: Price | ((state: State) => Price);
+    }[]
+  >();
+});
+
+test("Typewriter executes privileged mutations only with executePrivileged", () => {
+  const app = createTypewriterTest<
+    typeof STORAGE_LAYOUT,
+    typeof PRIVILEGED_MUTATIONS
+  >();
+  type Input = Parameters<typeof app.execute>[0];
+
+  expectTypeOf<Input["mutation"]["name"]>().toEqualTypeOf<
+    "Ping" | "CreateAccount" | "AddCredential" | "RemoveCredential"
+  >();
+  expectTypeOf<
+    Parameters<typeof app.executePrivileged>[0]
+  >().toEqualTypeOf<"SetPrice">();
+  expectTypeOf<
+    (typeof app.manifest.privilegedMutations)["SetPrice"]["id"]
+  >().toEqualTypeOf<0>();
+  expectTypeOf<keyof typeof app.manifest.mutations>().toEqualTypeOf<
+    "Ping" | "CreateAccount" | "AddCredential" | "RemoveCredential"
+  >();
+
+  type Params = Parameters<typeof app.executePrivileged<"SetPrice">>[1];
+  type Price = { price: bigint | string };
+  expectTypeOf<Params>().toEqualTypeOf<
+    | Price
+    | ((state: StorageView<typeof STORAGE_LAYOUT, false>["state"]) => Price)
+  >();
 });
 
 test("validateConfig lists every missing network field outside dev", () => {

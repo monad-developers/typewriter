@@ -56,9 +56,10 @@ export function createMutationSchema<
     const tableName = `${name.toLowerCase()}_mutations`;
     schema[tableName] = dbSchema.table(
       tableName,
+      // A privileged mutation has no authorization.
       mergeColumns(
         mutationColumns(),
-        authorizationColumns(),
+        mutation.privileged === true ? {} : authorizationColumns(),
         abiParametersToColumns(mutation.params),
       ),
     );
@@ -165,7 +166,9 @@ type MutationTableColumns<mutationConfig extends MutationsConfig[string]> =
   ColumnGroupFrom<
     ReturnType<typeof mutationColumns> &
       AbiParametersToColumns<mutationConfig["params"]> &
-      ReturnType<typeof authorizationColumns>
+      (mutationConfig extends { readonly privileged: true }
+        ? unknown
+        : ReturnType<typeof authorizationColumns>)
   >;
 
 type MutationTable<

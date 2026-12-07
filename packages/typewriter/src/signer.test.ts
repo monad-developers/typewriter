@@ -54,6 +54,7 @@ const manifest = {
     },
     ...BUILTIN_MUTATIONS,
   },
+  privilegedMutations: {},
 } as const;
 
 const P256_N =

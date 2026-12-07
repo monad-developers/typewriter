@@ -150,53 +150,76 @@ export function parseSolidity(output: SolcOutput, path: string): SolidityApp {
     });
   }
 
+  const privilegedEnum = contract.nodes.find(
+    (node) =>
+      node.nodeType === "EnumDefinition" && node.name === "PrivilegedMutation",
+  );
+
   const libraries = importedLibraries(unit, nodes);
   const mutations: SolidityApp["mutations"] = {};
   const entrypoints = contract.nodes.filter(
     (node) =>
       node.nodeType === "FunctionDefinition" && node.kind !== "constructor",
   );
-  for (const [id, { name }] of mutationEnum.members.entries()) {
-    if (Object.hasOwn(BUILTIN_MUTATIONS, name)) {
-      throw new ConfigError({
-        message: `Mutation.${name} is reserved by typewriter; rename it`,
-      });
+  const readMutations = (enumNode: AstNode, privileged: boolean): void => {
+    const enumName = enumNode.name;
+    for (const [id, { name }] of enumNode.members.entries()) {
+      if (Object.hasOwn(BUILTIN_MUTATIONS, name)) {
+        throw new ConfigError({
+          message: `${enumName}.${name} is reserved by typewriter; rename it`,
+        });
+      }
+      if (Object.hasOwn(mutations, name)) {
+        throw new ConfigError({
+          message: `${enumName}.${name} is also a member of Mutation; each mutation needs its own name`,
+        });
+      }
+      const matches = libraries.filter(
+        (library) => library.name === `${name}Mutation`,
+      );
+      if (matches.length !== 1) {
+        throw new ConfigError({
+          message: `${enumName}.${name} needs one library named ${name}Mutation in ${path} or its imports, but there are ${matches.length}`,
+        });
+      }
+      const library = matches[0]!;
+      const struct = library.nodes.find(
+        (node) => node.nodeType === "StructDefinition" && node.name === name,
+      );
+      // A privileged mutation has no account: the scheduler submits it.
+      const signature = privileged
+        ? `function execute(${stateStruct.name} storage state, ${name} memory mutation) internal`
+        : `function execute(${stateStruct.name} storage state, ${name} memory mutation, bytes32 accountID) internal`;
+      const expectedParams = privileged
+        ? `${stateStruct.id} storage,${struct?.id} memory`
+        : `${stateStruct.id} storage,${struct?.id} memory,bytes32 default`;
+      const execute = library.nodes.find(
+        (node) =>
+          node.nodeType === "FunctionDefinition" &&
+          node.name === "execute" &&
+          node.visibility === "internal" &&
+          node.returnParameters.parameters.length === 0 &&
+          node.parameters.parameters
+            .map(
+              (param) =>
+                `${param.typeName.referencedDeclaration ?? param.typeDescriptions.typeString} ${param.storageLocation}`,
+            )
+            .join() === expectedParams,
+      );
+      if (struct === undefined || execute === undefined) {
+        throw new ConfigError({
+          message: `${library.name} must declare \`struct ${name}\` with the mutation's params and \`${signature}\``,
+        });
+      }
+      const params = structParameters(struct, nodes);
+      mutations[name] = privileged
+        ? { id, params, privileged }
+        : { id, params };
+      entrypoints.push(execute);
     }
-    const matches = libraries.filter(
-      (library) => library.name === `${name}Mutation`,
-    );
-    if (matches.length !== 1) {
-      throw new ConfigError({
-        message: `Mutation.${name} needs one library named ${name}Mutation in ${path} or its imports, but there are ${matches.length}`,
-      });
-    }
-    const library = matches[0]!;
-    const struct = library.nodes.find(
-      (node) => node.nodeType === "StructDefinition" && node.name === name,
-    );
-    const signature = `function execute(${stateStruct.name} storage state, ${name} memory mutation, bytes32 accountID) internal`;
-    const execute = library.nodes.find(
-      (node) =>
-        node.nodeType === "FunctionDefinition" &&
-        node.name === "execute" &&
-        node.visibility === "internal" &&
-        node.returnParameters.parameters.length === 0 &&
-        node.parameters.parameters
-          .map(
-            (param) =>
-              `${param.typeName.referencedDeclaration ?? param.typeDescriptions.typeString} ${param.storageLocation}`,
-          )
-          .join() ===
-          `${stateStruct.id} storage,${struct?.id} memory,bytes32 default`,
-    );
-    if (struct === undefined || execute === undefined) {
-      throw new ConfigError({
-        message: `${library.name} must declare \`struct ${name}\` with the mutation's params and \`${signature}\``,
-      });
-    }
-    mutations[name] = { id, params: structParameters(struct, nodes) };
-    entrypoints.push(execute);
-  }
+  };
+  readMutations(mutationEnum, false);
+  if (privilegedEnum !== undefined) readMutations(privilegedEnum, true);
   checkDeterminism(
     entrypoints,
     nodes.get(contract.linearizedBaseContracts[1]!)!,

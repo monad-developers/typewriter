@@ -63,11 +63,16 @@ function mutationRow(mutation: AcceptedMutation): Record<string, unknown> {
   const { authorization } = mutation;
   return {
     execution_index: mutation.executionIndex,
-    authorization_account_id: authorization.accountID,
-    authorization_credential_id: authorization.credentialID,
-    authorization_nonce: authorization.nonce,
-    authorization_expiration: authorization.expiration,
-    authorization_signature: authorization.signature,
+    // A privileged mutation's table has no authorization columns.
+    ...(authorization === undefined
+      ? {}
+      : {
+          authorization_account_id: authorization.accountID,
+          authorization_credential_id: authorization.credentialID,
+          authorization_nonce: authorization.nonce,
+          authorization_expiration: authorization.expiration,
+          authorization_signature: authorization.signature,
+        }),
     ...abiParametersToValues(
       mutation.config.params,
       mutation.params as Parameters<typeof abiParametersToValues>[1],
@@ -168,7 +173,7 @@ export function selectAcceptedAt(
   schema: Record<string, PgTable>,
   executionIndex: bigint,
 ) {
-  const tables = Object.values(schema);
+  const tables = signedTables(schema);
   if (tables.length === 0) return [];
   return [
     builder.execute<AcceptedAtRow>(
@@ -184,6 +189,16 @@ export function selectAcceptedAt(
   ];
 }
 
+/**
+ * The tables of mutations that accounts sign. A privileged mutation's table has
+ * no signature, so recovery inserts its rows again with a new `accepted_at`.
+ */
+function signedTables(schema: Record<string, PgTable>): PgTable[] {
+  return Object.values(schema).filter(
+    (table) => getTableColumns(table)["authorization_signature"] !== undefined,
+  );
+}
+
 /** Sets `accepted_at` back on the rows from `executionIndex` on, by signature. */
 export function restoreAcceptedAt(
   schema: Record<string, PgTable>,
@@ -192,7 +207,7 @@ export function restoreAcceptedAt(
 ) {
   if (rows.length === 0) return [];
   const json = JSON.stringify(rows);
-  return Object.values(schema).map((table) =>
+  return signedTables(schema).map((table) =>
     builder.execute(sql`
     UPDATE ${table} AS mutation
     SET accepted_at = earlier.accepted_at::timestamptz
