@@ -1,68 +1,26 @@
 import { serve } from "bun";
-import { equity, liquidationPrice } from "perps-sdk";
+import { equity, liquidationPrice, notional, pnl } from "perps-sdk";
 import superjson from "superjson";
 import type { Hex } from "viem";
 import index from "../frontend/index.html";
-import { app, dev } from "./app";
+import { app, dev, readAccount, readPrices } from "./app";
 import {
   selectBlock,
   selectMutationByExecutionIndex,
   selectMutationsByAccount,
   selectMutationsByBlock,
-  selectRecentMutationCount,
 } from "./db-queries";
 
 const ACCOUNT_MUTATION_HISTORY_LIMIT = 50;
-const TPS_WINDOW_MS = 10000;
-const LIVE_BATCH_COUNT = 8;
-const LIVE_BLOCK_COUNT = 8;
-
-type LiveBatch = { id: number; mutationCount: number };
-
 // The mutation tables have no status column; derive it from `block_number`
 // and the latest finalized block. Until a block finalizes after startup,
 // included mutations read as "included".
 let finalizedBlockNumber = -1n;
-let acceptedBatches: LiveBatch[] = [];
-let includedBlocks: {
-  number: bigint;
-  hash: Hex;
-  timestamp: bigint;
-  batches: LiveBatch[];
-}[] = [];
-
-function liveBatch(batch: { id: number; mutations: unknown[] }): LiveBatch {
-  return { id: batch.id, mutationCount: batch.mutations.length };
-}
-
-app.on("batch", (batch) => {
-  if (batch.status !== "accepted") return;
-  acceptedBatches = [...acceptedBatches, liveBatch(batch)].slice(
-    -LIVE_BATCH_COUNT,
-  );
-});
 
 app.on("block", (block) => {
-  if (block.status === "removed") {
-    includedBlocks = includedBlocks.filter(({ hash }) => hash !== block.hash);
-    return;
+  if (block.status === "finalized" && block.number > finalizedBlockNumber) {
+    finalizedBlockNumber = block.number;
   }
-  if (block.status === "finalized") {
-    if (block.number > finalizedBlockNumber) {
-      finalizedBlockNumber = block.number;
-    }
-    return;
-  }
-  acceptedBatches = [];
-  includedBlocks = [
-    {
-      number: block.number,
-      hash: block.hash,
-      timestamp: block.timestamp,
-      batches: block.batches.map(liveBatch),
-    },
-    ...includedBlocks,
-  ].slice(0, LIVE_BLOCK_COUNT);
 });
 
 function withStatus(row: Record<string, unknown>) {
@@ -106,14 +64,19 @@ function accountCredentials(accountID: Hex) {
   }));
 }
 
-/** The account's position, valued at the oracle price. */
+/** The account's positions, valued at the oracle prices. */
 function position(accountID: Hex) {
-  const { collateral, size, entryPrice } = app.state.accounts[accountID];
-  const account = { collateral, size, entryPrice };
+  const prices = readPrices(app.state);
+  const account = readAccount(app.state, accountID);
   return {
-    ...account,
-    equity: equity(account, app.state.price),
-    liquidationPrice: liquidationPrice(account),
+    collateral: account.collateral,
+    equity: equity(account, prices),
+    notional: notional(account, prices),
+    positions: account.positions.map((position, market) => ({
+      ...position,
+      pnl: pnl(position, prices[market]!),
+      liquidationPrice: liquidationPrice(account, prices, market),
+    })),
   };
 }
 
@@ -137,20 +100,18 @@ const server = serve({
           return badRequest("Bad Request");
         }
 
-        await app.execute(body as Parameters<typeof app.execute>[0]);
+        try {
+          await app.execute(body as Parameters<typeof app.execute>[0]);
+        } catch (error) {
+          // A rejected mutation, such as a trade over 10x leverage.
+          return badRequest(
+            error instanceof Error ? error.message : "Rejected",
+          );
+        }
         return json({ status: "accepted" });
       },
     },
-    "/api/market": () => json({ price: app.state.price }),
-    "/api/tps": {
-      GET: async () => {
-        const count = await selectRecentMutationCount(TPS_WINDOW_MS);
-        return json(count / (TPS_WINDOW_MS / 1000));
-      },
-    },
-    "/api/live-blocks": {
-      GET: () => json({ acceptedBatches, includedBlocks }),
-    },
+    "/api/market": () => json({ prices: readPrices(app.state) }),
     "/api/blocks/:number": {
       GET: async (req) => {
         const number = intParam(req.params.number);

@@ -1,4 +1,4 @@
-import { fromFixed, MARKET } from "perps-sdk";
+import { formatPrice, fromFixed, MARKETS } from "perps-sdk";
 import type { ApiMutation } from "../hooks/useMutations";
 
 const KEY_TYPE_NAMES = ["p256", "webauthn-p256", "secp256k1"];
@@ -30,10 +30,14 @@ export function describeMutation(mutation: ApiMutation): string {
   }
   if (has(mutation, "size")) {
     const size = fixed(mutation.size);
-    return `${size > 0 ? "buy" : "sell"} ${Math.abs(size).toFixed(4)} ${MARKET}`;
+    const market = MARKETS[Number(mutation.market)]?.name ?? "?";
+    return `${size > 0 ? "buy" : "sell"} ${Math.abs(size).toFixed(4)} ${market}`;
   }
-  if (has(mutation, "price")) {
-    return `set price to $${fixed(mutation.price).toFixed(2)}`;
+  if (has(mutation, "prices")) {
+    const prices = (mutation.prices as (bigint | string)[]).map(
+      (price, id) => `${MARKETS[id]?.name ?? id} ${formatPrice(BigInt(price))}`,
+    );
+    return `set prices: ${prices.join(", ")}`;
   }
   if (has(mutation, "account")) {
     return `liquidate ${shortHex(String(mutation.account))}`;

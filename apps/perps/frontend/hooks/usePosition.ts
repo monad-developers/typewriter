@@ -1,21 +1,33 @@
 import { useQuery } from "@tanstack/react-query";
+import { MARKETS } from "perps-sdk";
 import type { Hex } from "viem";
 import { ApiError, request } from "../lib/api";
 
-export type Position = {
-  collateral: bigint;
+export type MarketPosition = {
   size: bigint;
   entryPrice: bigint;
-  equity: bigint;
+  pnl: bigint;
   liquidationPrice: bigint | null;
+};
+
+/** An account's collateral, and its position in each market by ID. */
+export type Position = {
+  collateral: bigint;
+  equity: bigint;
+  notional: bigint;
+  positions: MarketPosition[];
 };
 
 const EMPTY: Position = {
   collateral: 0n,
-  size: 0n,
-  entryPrice: 0n,
   equity: 0n,
-  liquidationPrice: null,
+  notional: 0n,
+  positions: MARKETS.map(() => ({
+    size: 0n,
+    entryPrice: 0n,
+    pnl: 0n,
+    liquidationPrice: null,
+  })),
 };
 
 export function usePosition(account: Hex | undefined) {

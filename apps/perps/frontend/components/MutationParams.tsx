@@ -1,4 +1,4 @@
-import { fromFixed } from "perps-sdk";
+import { fromFixed, MARKETS } from "perps-sdk";
 import type { ApiMutation } from "../hooks/useMutations";
 
 const PARAM_EXCLUDES = new Set([
@@ -18,12 +18,22 @@ const PARAM_EXCLUDES = new Set([
 ]);
 
 /** Params with 6 decimals, shown as numbers. */
-const FIXED_PARAMS = new Set(["amount", "size", "price"]);
+const FIXED_PARAMS = new Set(["amount", "size"]);
 
 function formatValue(label: string, value: unknown): string {
   if (value === null) return "null";
   if (FIXED_PARAMS.has(label)) {
     return fromFixed(BigInt(value as bigint | string)).toString();
+  }
+  if (label === "market") {
+    return MARKETS[Number(value)]?.name ?? String(value);
+  }
+  if (label === "prices" && Array.isArray(value)) {
+    return value
+      .map(
+        (price, id) => `${MARKETS[id]?.name ?? id} ${fromFixed(BigInt(price))}`,
+      )
+      .join(", ");
   }
   if (typeof value === "bigint") return value.toString();
   if (value instanceof Date) return value.toISOString();

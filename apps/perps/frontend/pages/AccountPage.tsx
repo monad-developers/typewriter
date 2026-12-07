@@ -1,4 +1,4 @@
-import { fromFixed, type PerpsManifest } from "perps-sdk";
+import { formatPrice, fromFixed, MARKETS, type PerpsManifest } from "perps-sdk";
 import { decodePermissions } from "typewriter/client";
 import { MutationDescription } from "../components/MutationDescription";
 import { useAccount } from "../hooks/useAccount";
@@ -10,13 +10,7 @@ const KEY_TYPE_LABELS = ["P256", "WebAuthnP256", "Secp256k1"] as const;
 const ALL_PERMISSIONS = (1n << 256n) - 1n;
 
 const KEY_COLUMNS = ["type", "permissions", "expiry", "publicKey"];
-const POSITION_COLUMNS = [
-  "collateral",
-  "size",
-  "entry",
-  "equity",
-  "liq. price",
-];
+const POSITION_COLUMNS = ["market", "size", "entry", "pnl", "liq. price"];
 const MUTATION_COLUMNS = ["index", "block", "status", "description"];
 
 const linkClass = "text-blue-500 hover:underline";
@@ -67,7 +61,11 @@ export function AccountPage() {
       </section>
 
       <section className="w-full p-4">
-        <h2 className="text-2xl font-bold mb-4">Position</h2>
+        <h2 className="text-2xl font-bold mb-4">Positions</h2>
+        <code className="block mb-4">
+          collateral: {account ? usd(account.position.collateral) : "..."} ·
+          equity: {account ? usd(account.position.equity) : "..."}
+        </code>
         <table className="w-full border-collapse">
           <thead>
             <tr className="border-b">
@@ -79,33 +77,37 @@ export function AccountPage() {
             </tr>
           </thead>
           <tbody>
-            {account ? (
-              <tr>
-                <td className="py-2 pr-6">
-                  <code>{usd(account.position.collateral)}</code>
-                </td>
-                <td className="py-2 pr-6">
-                  <code>{fromFixed(account.position.size).toFixed(4)}</code>
-                </td>
-                <td className="py-2 pr-6">
-                  <code>
-                    {account.position.size === 0n
-                      ? "—"
-                      : usd(account.position.entryPrice)}
-                  </code>
-                </td>
-                <td className="py-2 pr-6">
-                  <code>{usd(account.position.equity)}</code>
-                </td>
-                <td className="py-2 pr-6">
-                  <code>
-                    {account.position.liquidationPrice === null
-                      ? "—"
-                      : usd(account.position.liquidationPrice)}
-                  </code>
-                </td>
-              </tr>
-            ) : null}
+            {account
+              ? MARKETS.map(({ id, name }) => {
+                  const position = account.position.positions[id]!;
+                  const open = position.size !== 0n;
+                  return (
+                    <tr key={name} className="border-b last:border-0">
+                      <td className="py-2 pr-6">
+                        <code>{name}</code>
+                      </td>
+                      <td className="py-2 pr-6">
+                        <code>{fromFixed(position.size).toFixed(4)}</code>
+                      </td>
+                      <td className="py-2 pr-6">
+                        <code>
+                          {open ? formatPrice(position.entryPrice) : "—"}
+                        </code>
+                      </td>
+                      <td className="py-2 pr-6">
+                        <code>{open ? usd(position.pnl) : "—"}</code>
+                      </td>
+                      <td className="py-2 pr-6">
+                        <code>
+                          {position.liquidationPrice === null
+                            ? "—"
+                            : formatPrice(position.liquidationPrice)}
+                        </code>
+                      </td>
+                    </tr>
+                  );
+                })
+              : null}
           </tbody>
         </table>
       </section>

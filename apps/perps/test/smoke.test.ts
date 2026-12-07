@@ -37,14 +37,21 @@ async function request<T>(path: string, body?: unknown): Promise<T> {
 
 type Position = {
   collateral: bigint;
-  size: bigint;
-  entryPrice: bigint;
   equity: bigint;
-  liquidationPrice: bigint | null;
+  notional: bigint;
+  positions: {
+    size: bigint;
+    entryPrice: bigint;
+    pnl: bigint;
+    liquidationPrice: bigint | null;
+  }[];
 };
 
-const price = async () =>
-  (await request<{ price: bigint }>("/api/market")).price;
+const ETH = 0;
+const BTC = 1;
+
+const prices = async () =>
+  (await request<{ prices: bigint[] }>("/api/market")).prices;
 
 /** A new account, signed for by its root key, with `deposit` dollars. */
 async function trader(deposit: number) {
@@ -54,7 +61,7 @@ async function trader(deposit: number) {
   const sign = (
     mutation:
       | { name: "Deposit"; params: { amount: bigint } }
-      | { name: "Trade"; params: { size: bigint } },
+      | { name: "Trade"; params: { market: bigint; size: bigint } },
   ) =>
     signer.signMutation({
       ...mutation,
@@ -69,11 +76,14 @@ async function trader(deposit: number) {
   );
   return {
     id: create.accountID,
-    /** Trades `size` units of the asset: long if positive, short if negative. */
-    trade: async (size: number) =>
+    /** Trades `size` units of a market: long if positive, short if negative. */
+    trade: async (market: number, size: number) =>
       request(
         "/api",
-        await sign({ name: "Trade", params: { size: toFixed(size) } }),
+        await sign({
+          name: "Trade",
+          params: { market: BigInt(market), size: toFixed(size) },
+        }),
       ),
     position: () =>
       request<Position>(`/api/position?account=${create.accountID}`),
@@ -149,35 +159,42 @@ test("serves the trading UI and its bundle", async () => {
   expect((await bundle.text()).length).toBeGreaterThan(1000);
 });
 
-test("the oracle moves the price", async () => {
+test("the oracle moves every market's price", async () => {
   const first = await eventually(async () => {
-    const value = await price();
-    return value > 0n ? value : undefined;
+    const values = await prices();
+    return values.length === 3 && values.every((value) => value > 0n)
+      ? values
+      : undefined;
   }, 10_000);
-  await eventually(
-    async () => ((await price()) !== first ? true : undefined),
-    10_000,
-  );
+  await eventually(async () => {
+    const values = await prices();
+    return values.every((value, id) => value !== first[id]) ? true : undefined;
+  }, 10_000);
 });
 
 test("a trader deposits, trades at the oracle price, and sees it in their history", async () => {
   const alice = await trader(1000);
   expect((await alice.position()).collateral).toBe(toFixed(1000));
 
-  // 0.1 units is well under 1x leverage, so the oracle can't liquidate it.
-  await alice.trade(0.1);
+  // Small positions in two markets, together well under 1x leverage, so the
+  // oracle can't liquidate them.
+  await alice.trade(ETH, 0.1);
+  await alice.trade(BTC, -0.001);
   const position = await alice.position();
-  expect(position.size).toBe(toFixed(0.1));
-  expect(position.entryPrice).toBeGreaterThan(0n);
+  expect(position.positions[ETH]!.size).toBe(toFixed(0.1));
+  expect(position.positions[ETH]!.entryPrice).toBeGreaterThan(0n);
+  expect(position.positions[BTC]!.size).toBe(toFixed(-0.001));
+  expect(position.notional).toBeGreaterThan(0n);
 
-  // More than 10x leverage is rejected, and the position is unchanged.
-  await expect(alice.trade(1000)).rejects.toThrow("InsufficientMargin");
-  expect((await alice.position()).size).toBe(toFixed(0.1));
+  // More than 50x total leverage is rejected, and the positions are unchanged.
+  await expect(alice.trade(ETH, 1000)).rejects.toThrow("InsufficientMargin");
+  expect((await alice.position()).positions[ETH]!.size).toBe(toFixed(0.1));
 
-  // Closing the position realizes its profit or loss into collateral.
-  await alice.trade(-0.1);
+  // Closing the positions realizes their profit or loss into collateral.
+  await alice.trade(ETH, -0.1);
+  await alice.trade(BTC, 0.001);
   const closed = await alice.position();
-  expect(closed.size).toBe(0n);
+  expect(closed.positions.every(({ size }) => size === 0n)).toBe(true);
   expect(closed.collateral).toBe(closed.equity);
 
   const account = await request<{ mutations: { execution_index: bigint }[] }>(
@@ -187,22 +204,23 @@ test("a trader deposits, trades at the oracle price, and sees it in their histor
   const latest = await request<{ size: bigint }>(
     `/api/mutation?executionIndex=${account.mutations[0]!.execution_index}`,
   );
-  expect(latest.size).toBe(toFixed(-0.1));
+  expect(latest.size).toBe(toFixed(0.001));
 });
 
 test("a price move liquidates leveraged positions in the same step", async () => {
-  // At 9x, a move of about 5.5% against a position liquidates it. One side
-  // or the other loses on every move.
-  const notional = 9 * 1000;
-  const units = notional / (Number(await price()) / 1e6);
+  // At 30x, a move of about 1.3% against a position takes it past 50x and
+  // liquidates it. One side or the other loses on every move.
+  const notional = 30 * 1000;
+  const units = notional / (Number((await prices())[ETH]!) / 1e6);
   const long = await trader(1000);
   const short = await trader(1000);
-  await long.trade(units);
-  await short.trade(-units);
+  await long.trade(ETH, units);
+  await short.trade(ETH, -units);
 
   const liquidated = await eventually(async () => {
     for (const account of [long, short]) {
-      if ((await account.position()).size === 0n) return account;
+      const { positions } = await account.position();
+      if (positions[ETH]!.size === 0n) return account;
     }
     return undefined;
   }, 30_000);
@@ -218,15 +236,14 @@ test("a price move liquidates leveraged positions in the same step", async () =>
   expect(history.length).toBeGreaterThan(0);
 }, 60_000);
 
-test("blocks land with the app's settlements", async () => {
-  const { includedBlocks } = await eventually(async () => {
-    const live = await request<{ includedBlocks: { number: bigint }[] }>(
-      "/api/live-blocks",
-    );
-    return live.includedBlocks.length > 0 ? live : undefined;
+test("a trader's mutations land in blocks", async () => {
+  const bob = await trader(100);
+  const block = await eventually(async () => {
+    const { mutations } = await request<{
+      mutations: { block_number: bigint | null }[];
+    }>(`/api/account/${bob.id}`);
+    return mutations[0]?.block_number ?? undefined;
   }, 10_000);
-  const block = await request<{ number: string }>(
-    `/api/blocks/${includedBlocks[0]!.number}`,
-  );
-  expect(block.number).toBe(includedBlocks[0]!.number.toString());
+  const landed = await request<{ number: string }>(`/api/blocks/${block}`);
+  expect(landed.number).toBe(block.toString());
 });

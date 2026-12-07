@@ -2,7 +2,6 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState } from "react";
 import { Deposit } from "./components/Deposit";
 import { Header } from "./components/Header";
-import { LiveBlocks } from "./components/LiveBlocks";
 import { Market } from "./components/Market";
 import { useDemoSignUp } from "./hooks/useDemoSignUp";
 import { usePosition } from "./hooks/usePosition";
@@ -62,7 +61,7 @@ function TradeRoute() {
     );
   if (!position.data) return <Shell compact />;
   // Someone with no collateral and no position has nothing to trade with.
-  if (position.data.collateral === 0n && position.data.size === 0n) {
+  if (position.data.collateral === 0n && position.data.notional === 0n) {
     return (
       <Shell compact>
         <main className="flex-1 flex items-center justify-center pt-6">
@@ -75,7 +74,6 @@ function TradeRoute() {
     <Shell>
       <main className="flex-1 pt-6">
         <Market />
-        <LiveBlocks />
       </main>
     </Shell>
   );

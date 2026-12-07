@@ -3,11 +3,12 @@ pragma solidity ^0.8.20;
 
 import {SchedulerCredential, Typewriter, UnknownMutation, UnknownPrivilegedMutation} from "typewriter/Typewriter.sol";
 
-/// One perpetual market, traded at the oracle price. Amounts and prices have 6 decimals: a `size` of 1e6 is one
-/// unit of the asset, and a `price` or `collateral` of 1e6 is one dollar.
+/// Perpetual markets traded at the oracle price, with one collateral balance per account across all of them. Amounts
+/// and prices have 6 decimals: a `size` of 1e6 is one unit of the asset, and a `price` or `collateral` of 1e6 is one
+/// dollar.
 struct State {
-    /// The oracle price, which only the scheduler sets.
-    int256 price;
+    /// Each market's oracle price, which only the scheduler sets.
+    mapping(uint256 market => int256) prices;
     /// Every account that has traded, for the runtime to find accounts to liquidate.
     bytes32[] traders;
     mapping(bytes32 => Account) accounts;
@@ -16,41 +17,53 @@ struct State {
 struct Account {
     /// Deposits plus realized profit and loss.
     int256 collateral;
+    mapping(uint256 market => Position) positions;
+    bool traded;
+}
+
+struct Position {
     /// Long if positive, short if negative.
     int256 size;
     /// The price that `size` was last settled at.
     int256 entryPrice;
-    bool traded;
 }
 
+uint256 constant MARKET_COUNT = 3;
 int256 constant ONE = 1e6;
-// A trade must leave equity of at least 10% of the position's value: 10x leverage at most.
-int256 constant INITIAL_MARGIN_DIVISOR = 10;
-// A position whose equity falls below 5% of its value is liquidated.
-int256 constant MAINTENANCE_MARGIN_DIVISOR = 20;
+// A trade may leave positions worth at most 50x equity, and positions worth more than that are liquidated.
+int256 constant MAX_LEVERAGE = 50;
 
 error NoPrice();
+error UnknownMarket();
 error InsufficientMargin();
 
-/// Collateral plus the position's profit or loss at `price`.
-function equity(Account storage account, int256 price) view returns (int256) {
-    return account.collateral + account.size * (price - account.entryPrice) / ONE;
+/// Collateral plus every position's profit or loss at the oracle prices.
+function equity(State storage state, Account storage account) view returns (int256 total) {
+    total = account.collateral;
+    for (uint256 market; market < MARKET_COUNT; market++) {
+        Position storage position = account.positions[market];
+        total += position.size * (state.prices[market] - position.entryPrice) / ONE;
+    }
 }
 
-/// The position's value at `price`.
-function notional(Account storage account, int256 price) view returns (int256) {
-    int256 size = account.size < 0 ? -account.size : account.size;
-    return size * price / ONE;
+/// The value of every position at the oracle prices.
+function notional(State storage state, Account storage account) view returns (int256 total) {
+    for (uint256 market; market < MARKET_COUNT; market++) {
+        int256 size = account.positions[market].size;
+        total += (size < 0 ? -size : size) * state.prices[market] / ONE;
+    }
 }
 
-function isLiquidatable(Account storage account, int256 price) view returns (bool) {
-    return equity(account, price) * MAINTENANCE_MARGIN_DIVISOR < notional(account, price);
+function isOverLeveraged(State storage state, Account storage account) view returns (bool) {
+    return equity(state, account) * MAX_LEVERAGE < notional(state, account);
 }
 
-/// Realizes the position's profit or loss into collateral, so it reads as entered at `price`.
-function settle(Account storage account, int256 price) {
-    account.collateral = equity(account, price);
-    account.entryPrice = price;
+/// Realizes a position's profit or loss into collateral, so it reads as entered at the oracle price.
+function settle(State storage state, Account storage account, uint256 market) {
+    Position storage position = account.positions[market];
+    int256 price = state.prices[market];
+    account.collateral += position.size * (price - position.entryPrice) / ONE;
+    position.entryPrice = price;
 }
 
 library DepositMutation {
@@ -67,20 +80,19 @@ library DepositMutation {
 }
 
 library TradeMutation {
-    /// Buys `size` at the oracle price if positive, or sells if negative.
+    /// Buys `size` in `market` at the oracle price if positive, or sells if negative.
     struct Trade {
+        uint256 market;
         int256 size;
     }
 
     function execute(State storage state, Trade memory trade, bytes32 accountID) internal {
-        int256 price = state.price;
-        if (price <= 0) revert NoPrice();
+        if (trade.market >= MARKET_COUNT) revert UnknownMarket();
+        if (state.prices[trade.market] <= 0) revert NoPrice();
         Account storage account = state.accounts[accountID];
-        settle(account, price);
-        account.size += trade.size;
-        if (equity(account, price) * INITIAL_MARGIN_DIVISOR < notional(account, price)) {
-            revert InsufficientMargin();
-        }
+        settle(state, account, trade.market);
+        account.positions[trade.market].size += trade.size;
+        if (isOverLeveraged(state, account)) revert InsufficientMargin();
         if (!account.traded) {
             account.traded = true;
             state.traders.push(accountID);
@@ -88,28 +100,34 @@ library TradeMutation {
     }
 }
 
-library SetPriceMutation {
-    struct SetPrice {
-        int256 price;
+library SetPricesMutation {
+    /// Every market's price, by market.
+    struct SetPrices {
+        int256[] prices;
     }
 
-    function execute(State storage state, SetPrice memory setPrice) internal {
-        state.price = setPrice.price;
+    function execute(State storage state, SetPrices memory setPrices) internal {
+        if (setPrices.prices.length != MARKET_COUNT) revert UnknownMarket();
+        for (uint256 market; market < MARKET_COUNT; market++) {
+            state.prices[market] = setPrices.prices[market];
+        }
     }
 }
 
 library LiquidateMutation {
-    /// Closes `account`'s position at the oracle price if it is below maintenance margin, and does nothing
-    /// otherwise. Losses beyond the account's collateral are written off.
+    /// Closes every position of `account` at the oracle prices if they are worth more than 50x its equity, and does
+    /// nothing otherwise. Losses beyond the account's collateral are written off.
     struct Liquidate {
         bytes32 account;
     }
 
     function execute(State storage state, Liquidate memory liquidate) internal {
         Account storage account = state.accounts[liquidate.account];
-        if (!isLiquidatable(account, state.price)) return;
-        settle(account, state.price);
-        account.size = 0;
+        if (!isOverLeveraged(state, account)) return;
+        for (uint256 market; market < MARKET_COUNT; market++) {
+            settle(state, account, market);
+            account.positions[market].size = 0;
+        }
         if (account.collateral < 0) account.collateral = 0;
     }
 }
@@ -121,7 +139,7 @@ contract Perps is Typewriter {
     }
 
     enum PrivilegedMutation {
-        SetPrice,
+        SetPrices,
         Liquidate
     }
 
@@ -140,8 +158,8 @@ contract Perps is Typewriter {
     }
 
     function dispatchPrivileged(uint8 mutation, bytes memory mutationData) internal override {
-        if (mutation == uint8(PrivilegedMutation.SetPrice)) {
-            SetPriceMutation.execute(state, abi.decode(mutationData, (SetPriceMutation.SetPrice)));
+        if (mutation == uint8(PrivilegedMutation.SetPrices)) {
+            SetPricesMutation.execute(state, abi.decode(mutationData, (SetPricesMutation.SetPrices)));
         } else if (mutation == uint8(PrivilegedMutation.Liquidate)) {
             LiquidateMutation.execute(state, abi.decode(mutationData, (LiquidateMutation.Liquidate)));
         } else {
