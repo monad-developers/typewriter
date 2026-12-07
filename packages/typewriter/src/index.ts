@@ -6,6 +6,7 @@ import {
   type MutationConfig,
   type MutationsConfig,
   type PrivilegedMutationName,
+  type RuntimeTriggers,
   type SequencingConfig,
   type SignedMutationName,
   type StorageConfig,
@@ -26,8 +27,9 @@ import type {
   BlockListener,
   MutationListener,
   On,
-  PrivilegedMutationParams,
+  PrivilegedMutationParamsInput,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./typewriter-types";
 
 /** A `TypewriterEffect` with Promise and callback APIs, already running. */
@@ -51,7 +53,7 @@ export type Typewriter<
     const name extends PrivilegedMutationName<mutationsConfig>,
   >(
     name: name,
-    params: PrivilegedMutationParams<mutationsConfig, name>,
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>,
   ) => Promise<void>;
   on: On<sequencingConfig, mutationsConfig, () => void>;
 };
@@ -99,6 +101,7 @@ export {
   MutationHaltedError,
   MutationRevertedError,
   MutationTooLargeError,
+  PrivilegedParamsError,
   type ProgramError,
   ProgramStoppedError,
   RelayerBalanceError,
@@ -122,10 +125,13 @@ export type {
   KeyType,
   MutationEvent,
   MutationStatus,
+  PrivilegedMutationParamsInput,
   RemoveCredentialParams,
   SchedulerCredential,
+  TriggeredMutation,
   TypewriterMutation,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./typewriter-types";
 export {
   UnrecoverableReorgError,
@@ -157,7 +163,12 @@ export function createTypewriter<
   const dev extends boolean = false,
 >(
   entrypoint: entrypoint,
-  config: TypewriterConfig<sequencingConfig, dev>,
+  config: TypewriterConfig<sequencingConfig, dev> & {
+    triggers?: TypewriterTriggers<
+      EntrypointStorageConfig<entrypoint>,
+      EntrypointMutationsConfig<entrypoint>
+    >;
+  },
 ): Promise<
   Typewriter<
     EntrypointStorageConfig<entrypoint>,
@@ -165,6 +176,10 @@ export function createTypewriter<
     sequencingConfig
   >
 > {
+  // The runtime calls each trigger with what its type promises.
+  const runtimeConfig = config as TypewriterConfig<sequencingConfig, dev> & {
+    triggers?: RuntimeTriggers;
+  };
   type Result = Typewriter<
     EntrypointStorageConfig<entrypoint>,
     EntrypointMutationsConfig<entrypoint>,
@@ -183,7 +198,7 @@ export function createTypewriter<
     Effect.gen(function* () {
       // Check the config before `dev` mode starts Anvil for it.
       yield* Effect.try({
-        try: () => validateConfig(config),
+        try: () => validateConfig(runtimeConfig),
         catch: (error) => error,
       });
       const solidityApp = yield* Effect.tryPromise({
@@ -192,7 +207,12 @@ export function createTypewriter<
       });
       const devChain = config.dev === true ? yield* startDevChain() : undefined;
       const app = yield* Effect.try({
-        try: () => createTypewriterApp({ config, ...solidityApp, devChain }),
+        try: () =>
+          createTypewriterApp({
+            config: runtimeConfig,
+            ...solidityApp,
+            devChain,
+          }),
         catch: (error) => error,
       });
       const [rpcUrl, ...rpcUrls] = app.rpcUrls;

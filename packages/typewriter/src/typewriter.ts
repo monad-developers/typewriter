@@ -128,6 +128,7 @@ import {
   MutationHaltedError,
   MutationRevertedError,
   MutationTooLargeError,
+  PrivilegedParamsError,
   type ProgramError,
   ProgramStoppedError,
   RecoveryError,
@@ -154,7 +155,7 @@ import type {
   MutationEvent,
   MutationListener,
   On,
-  PrivilegedMutationParams,
+  PrivilegedMutationParamsInput,
   ReceivedMutation,
   RejectedMutation,
   RuntimeBatch,
@@ -210,7 +211,7 @@ export type TypewriterEffect<
     const name extends PrivilegedMutationName<mutationsConfig>,
   >(
     name: name,
-    params: PrivilegedMutationParams<mutationsConfig, name>,
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>,
   ) => Effect.Effect<void, ExecuteError>;
   on: On<sequencingConfig, mutationsConfig, Effect.Effect<() => void>>;
   /**
@@ -327,7 +328,7 @@ function updateMutationToUnincluded(
 }
 
 function mutationToEvent(mutation: RuntimeMutation): MutationEvent {
-  const { config: _config, ...event } = mutation;
+  const { config: _config, resolveParams: _resolveParams, ...event } = mutation;
   return event as MutationEvent;
 }
 
@@ -1220,6 +1221,107 @@ export function createTypewriterEffect<
         }
       });
 
+    /**
+     * A privileged mutation whose params `resolve` computes just before it
+     * executes, so it has no params, and no `received` event, until then.
+     */
+    const privilegedFromFunction = (
+      name: string,
+      resolve: (state: unknown) => unknown,
+    ): ReceivedMutation => ({
+      name,
+      params: undefined,
+      authorization: undefined,
+      resolveParams: resolve,
+      status: "received",
+      config: app.mutations[name]!,
+    });
+
+    /**
+     * Computes the params of a privileged mutation submitted with a function
+     * of state, from the state it is about to execute against: after every
+     * execution before it in its group. It fails, rejecting only the
+     * mutation, if the function throws, isn't synchronous, or returns params
+     * that don't fit the mutation.
+     */
+    const resolveParams = (
+      mutation: ReceivedMutation,
+    ): Effect.Effect<void, PrivilegedParamsError> =>
+      Effect.gen(function* () {
+        const resolve = mutation.resolveParams;
+        if (resolve === undefined) return;
+        delete mutation.resolveParams;
+        const toError = (cause: unknown) =>
+          new PrivilegedParamsError({ mutation: mutation.name, cause });
+        // Cloning inside the `try` makes output that can't be cloned reject
+        // the mutation, not stop the accept loop with a defect.
+        const result = yield* Effect.try({
+          try: () => {
+            const result = resolve(state);
+            if (result instanceof Promise) {
+              throw new Error(
+                "A privileged mutation's params function must return its params synchronously, not a promise",
+              );
+            }
+            return structuredClone(result);
+          },
+          catch: toError,
+        });
+        mutation.params = yield* Schema.decodeUnknownEffect(
+          privilegedParamsSchemas.get(mutation.name)!,
+        )(result).pipe(Effect.mapError(toError));
+      });
+
+    /**
+     * The privileged mutations that `mutation`'s trigger returns, to execute
+     * right after it. A trigger that throws, returns something other than an
+     * array, or names something that isn't a privileged mutation is logged
+     * and fires nothing, so a broken trigger never stops a batch.
+     */
+    const fireTrigger = (
+      mutation: AcceptedMutation,
+    ): Effect.Effect<ReceivedMutation[]> => {
+      const trigger = app.triggers.get(mutation.name);
+      if (trigger === undefined) return Effect.succeed([]);
+      return Effect.try({
+        try: () => {
+          const result: unknown = trigger({
+            state,
+            mutation: structuredClone(mutationToEvent(mutation)),
+          });
+          if (!Array.isArray(result)) {
+            throw new Error(
+              "A trigger must return an array of privileged mutations synchronously",
+            );
+          }
+          // Params, static or a function of state, are checked just before
+          // the mutation executes, like a function's from `executePrivileged`.
+          return result.map((entry: { name?: unknown; params?: unknown }) => {
+            const { name, params } = entry ?? {};
+            if (!isPrivilegedMutationName(name)) {
+              throw new Error(
+                `A trigger returned ${String(name)}, which is not a privileged mutation`,
+              );
+            }
+            return privilegedFromFunction(
+              name,
+              typeof params === "function"
+                ? (params as (state: unknown) => unknown)
+                : () => params,
+            );
+          });
+        },
+        catch: (cause) => cause,
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logError("Failed trigger", cause).pipe(
+            Effect.annotateLogs({ trigger: mutation.name }),
+            Effect.as([]),
+          ),
+        ),
+      );
+    };
+
     const executeMutation = (
       mutation: ReceivedMutation,
       newPreimages: Hex.Hex[],
@@ -1234,6 +1336,7 @@ export function createTypewriterEffect<
     ) =>
       Effect.gen(function* () {
         const { timestamp } = block;
+        yield* resolveParams(mutation);
         const fromExecutionHash = yield* readExecutionHash;
         const calldata = yield* encodeMutation(
           mutation,
@@ -1368,7 +1471,12 @@ export function createTypewriterEffect<
         // Each call is answered once the group commits, rejected or not, with
         // its event, so a crash before then leaves the call unanswered.
         const replies: Effect.Effect<void>[] = [];
-        for (const { mutation, reply } of received) {
+        // A trigger's mutations go in right after the mutation that fired it.
+        const queue: ((typeof received)[number] & { trigger?: string })[] = [
+          ...received,
+        ];
+        for (let i = 0; i < queue.length; i++) {
+          const { mutation, reply, trigger } = queue[i]!;
           const result = yield* Effect.result(
             executeMutation(mutation, newPreimages, block, again),
           );
@@ -1382,6 +1490,12 @@ export function createTypewriterEffect<
                 Deferred.fail(reply, result.failure).pipe(Effect.asVoid),
               );
             }
+            if (trigger !== undefined) {
+              yield* Effect.logWarning(
+                "Rejected triggered mutation",
+                result.failure,
+              ).pipe(Effect.annotateLogs({ trigger, mutation: mutation.name }));
+            }
             continue;
           }
           accepted.push(result.success);
@@ -1391,6 +1505,20 @@ export function createTypewriterEffect<
               Deferred.succeed(reply, result.success.mutation).pipe(
                 Effect.asVoid,
               ),
+            );
+          }
+          // Triggered mutations don't fire triggers, and a mutation executing
+          // again already has its triggered mutations among those executing
+          // again.
+          if (trigger === undefined && again === undefined) {
+            const triggered = yield* fireTrigger(result.success.mutation);
+            queue.splice(
+              i + 1,
+              0,
+              ...triggered.map((m) => ({
+                mutation: m,
+                trigger: mutation.name,
+              })),
             );
           }
         }
@@ -2390,6 +2518,11 @@ export function createTypewriterEffect<
         if (!isPrivilegedMutationName(name)) {
           return yield* new UnknownMutationError({ mutation: name });
         }
+        if (typeof params === "function") {
+          return yield* receiveMutation(
+            privilegedFromFunction(name, params as (state: unknown) => unknown),
+          );
+        }
         const decodedParams = yield* Schema.decodeUnknownEffect(
           privilegedParamsSchemas.get(name)!,
         )(structuredClone(params)).pipe(
@@ -2420,7 +2553,11 @@ export function createTypewriterEffect<
           }),
         );
 
-        yield* emitMutation(runtimeMutation);
+        // A mutation whose params are a function of state has no params, and
+        // so no `received` event, until it executes.
+        if (runtimeMutation.resolveParams === undefined) {
+          yield* emitMutation(runtimeMutation);
+        }
         const reply = yield* Deferred.make<
           AcceptedMutation,
           ExecuteMutationError

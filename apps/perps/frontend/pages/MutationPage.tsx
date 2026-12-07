@@ -1,0 +1,119 @@
+import { describeMutation } from "../components/MutationDescription";
+import {
+  MutationLifecycle,
+  type StageTimestamps,
+} from "../components/MutationLifecycle";
+import { MutationParams } from "../components/MutationParams";
+import { useAccount } from "../hooks/useAccount";
+import { useMutation } from "../hooks/useMutation";
+import type { ApiMutation } from "../hooks/useMutations";
+import { Link, useMatch } from "../lib/router";
+
+const KEY_TYPE_LABELS = ["P256", "WebAuthnP256", "Secp256k1"] as const;
+
+function stageTimestamps(mutation: ApiMutation): StageTimestamps {
+  const out: StageTimestamps = {};
+  out.accepted = mutation.accepted_at.toISOString();
+  if (mutation.block_timestamp !== null) {
+    out.included = new Date(
+      Number(mutation.block_timestamp) * 1000,
+    ).toISOString();
+  }
+  return out;
+}
+
+const linkClass = "text-blue-500 hover:underline";
+
+function shortAddr(addr: string) {
+  return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
+}
+
+export function MutationPage() {
+  const match = useMatch<"executionIndex">("/mutation/:executionIndex");
+  const query = useMutation(match?.params.executionIndex);
+
+  const mutation = query.data;
+
+  const timestamps = mutation ? stageTimestamps(mutation) : undefined;
+
+  const account = useAccount(mutation?.authorization_account_id);
+  const keyType =
+    mutation && account.data
+      ? (account.data.credentials[Number(mutation.authorization_credential_id)]
+          ?.keyType ?? null)
+      : null;
+
+  return (
+    <div className="min-h-screen w-full flex flex-col">
+      <section className="w-full border-b p-4 flex flex-col gap-2">
+        <h2 className="text-2xl font-bold">Message</h2>
+        <code>
+          execution index: {mutation?.execution_index.toString() ?? "..."}
+        </code>
+        <code>
+          block:{" "}
+          {mutation?.block_number != null ? (
+            <Link to={`/block/${mutation.block_number}`} className={linkClass}>
+              {mutation.block_number.toString()}
+            </Link>
+          ) : (
+            "..."
+          )}
+        </code>
+      </section>
+
+      <section className="w-full border-b p-4">
+        <h2 className="text-2xl font-bold mb-4">Lifecycle</h2>
+        <MutationLifecycle status={mutation?.status} timestamps={timestamps} />
+      </section>
+
+      <div className="w-full border-b flex flex-col md:flex-row">
+        <section className="flex-1 p-4 flex flex-col gap-2 md:border-r border-b md:border-b-0">
+          <h2 className="text-2xl font-bold mb-2">Parameters</h2>
+          <code>
+            description: {mutation ? describeMutation(mutation) : "..."}
+          </code>
+          {mutation ? <MutationParams mutation={mutation} /> : null}
+        </section>
+
+        <section className="flex-1 min-w-0 p-4 flex flex-col gap-2">
+          <h2 className="text-2xl font-bold mb-2">Signature</h2>
+          {mutation && mutation.authorization_account_id === undefined ? (
+            <code>privileged: executed by the scheduler, with no account</code>
+          ) : (
+            <>
+              <code>
+                account:{" "}
+                {mutation?.authorization_account_id ? (
+                  <Link
+                    to={`/account/${mutation.authorization_account_id}`}
+                    className={linkClass}
+                  >
+                    {shortAddr(mutation.authorization_account_id)}
+                  </Link>
+                ) : (
+                  "..."
+                )}
+              </code>
+              <code>
+                type:{" "}
+                {mutation == null
+                  ? "..."
+                  : mutation.authorization_credential_id === 0n
+                    ? "root"
+                    : keyType != null
+                      ? KEY_TYPE_LABELS[keyType]
+                      : "..."}
+              </code>
+            </>
+          )}
+        </section>
+      </div>
+
+      <section className="w-full p-4 flex flex-col gap-2">
+        <h2 className="text-2xl font-bold mb-2">State changes</h2>
+        <code className="text-muted-foreground">coming soon</code>
+      </section>
+    </div>
+  );
+}
