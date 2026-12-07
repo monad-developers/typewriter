@@ -9,7 +9,9 @@ import type {
   ResolvedTypewriterMutationConfig,
   SequencingConfig,
   SignedMutationName,
+  StorageConfig,
 } from "./config";
+import type { StorageRootProperty } from "./typewriter";
 import type { KeyType, SchedulerRole } from "./typewriter-constants";
 import type { ExecuteMutationError } from "./typewriter-errors";
 
@@ -233,7 +235,13 @@ type ToMutationEvent<
   ? privileged extends true
     ? Omit<mutation, RuntimeOnlyField | "name" | "params" | "authorization"> & {
         name: name;
-        params: params;
+        /**
+         * `undefined` on a rejection of a mutation whose params were a
+         * function of state that failed before returning them.
+         */
+        params: mutation extends { status: "rejected" }
+          ? params | undefined
+          : params;
         authorization: undefined;
       }
     : Omit<mutation, RuntimeOnlyField | "name" | "params" | "authorization"> & {
@@ -324,3 +332,52 @@ export type On<
 } & ([sequence] extends ["fifo"]
   ? unknown
   : (event: "batch", cb: BatchListener<mutationsConfig>) => unsubscribe);
+
+/**
+ * A privileged mutation's params, or a synchronous function that computes
+ * them from the app's `state` just before the mutation executes, after every
+ * execution before it in its batch.
+ */
+export type PrivilegedMutationParamsInput<
+  storageConfig extends StorageConfig,
+  mutationsConfig extends MutationsConfig,
+  name extends PrivilegedMutationName<mutationsConfig>,
+> =
+  | PrivilegedMutationParams<mutationsConfig, name>
+  | ((
+      state: StorageRootProperty<storageConfig, "state">,
+    ) => PrivilegedMutationParams<mutationsConfig, name>);
+
+/** A privileged mutation that a trigger returns, to execute next. */
+export type TriggeredMutation<
+  storageConfig extends StorageConfig,
+  mutationsConfig extends MutationsConfig,
+> = {
+  [name in PrivilegedMutationName<mutationsConfig>]: {
+    name: name;
+    params: PrivilegedMutationParamsInput<storageConfig, mutationsConfig, name>;
+  };
+}[PrivilegedMutationName<mutationsConfig>];
+
+/**
+ * Privileged mutations to execute right after a mutation is accepted, keyed
+ * by that mutation's name. Each trigger gets the app's `state`, which already
+ * holds the accepted mutation's writes, and the accepted mutation's event. The
+ * mutations it returns execute next, in order, before anything else in the
+ * batch, and don't fire triggers themselves. A trigger is synchronous and
+ * holds up the batch while it runs, so keep it cheap. One that throws is
+ * logged and fires nothing, and a returned mutation that is rejected is
+ * logged and dropped.
+ */
+export type TypewriterTriggers<
+  storageConfig extends StorageConfig = StorageConfig,
+  mutationsConfig extends MutationsConfig = MutationsConfig,
+> = {
+  [name in keyof mutationsConfig & string]?: (args: {
+    state: StorageRootProperty<storageConfig, "state">;
+    mutation: Extract<
+      MutationEvent<mutationsConfig>,
+      { name: name; status: "accepted" }
+    >;
+  }) => readonly TriggeredMutation<storageConfig, mutationsConfig>[];
+};

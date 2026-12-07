@@ -21,18 +21,15 @@ import {
   loadSolidityApp,
   type TypewriterSolidityEntrypoint,
 } from "./sol-build";
-import {
-  createTypewriterEffect,
-  type PrivilegedMutationParamsInput,
-  type TypewriterEffect,
-  type TypewriterTriggers,
-} from "./typewriter";
+import { createTypewriterEffect, type TypewriterEffect } from "./typewriter";
 import type {
   BatchListener,
   BlockListener,
   MutationListener,
   On,
+  PrivilegedMutationParamsInput,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./typewriter-types";
 
 /** A `TypewriterEffect` with Promise and callback APIs, already running. */
@@ -87,11 +84,6 @@ export {
   type RpcTransportError,
 } from "./rpc-transport";
 export type { TypewriterSolidityEntrypoint } from "./sol-build";
-export type {
-  PrivilegedMutationParamsInput,
-  TriggeredMutation,
-  TypewriterTriggers,
-} from "./typewriter";
 export {
   SCHEDULER_ADD_CREDENTIAL_EIP712_TYPES,
   SCHEDULER_REMOVE_CREDENTIAL_EIP712_TYPES,
@@ -133,10 +125,13 @@ export type {
   KeyType,
   MutationEvent,
   MutationStatus,
+  PrivilegedMutationParamsInput,
   RemoveCredentialParams,
   SchedulerCredential,
+  TriggeredMutation,
   TypewriterMutation,
   TypewriterMutationInput,
+  TypewriterTriggers,
 } from "./typewriter-types";
 export {
   UnrecoverableReorgError,
